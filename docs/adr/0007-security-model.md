@@ -26,6 +26,11 @@ and resume tool, not a credential manager, proxy, or router.
 
 ## Decision Outcome
 
+ADR-009 adds a private, disposable Auryn-owned session cache. The read-only
+boundary against provider storage remains in force. Conversation previews can
+contain user-pasted secrets, so the cache's security limits are documented in
+`SECURITY.md`.
+
 Chosen option: "read-only access with explicit, argument-built spawning." Auryn
 is read-only against provider session storage and never writes to
 provider-owned paths. Parsing is defensive: file sizes are bounded
@@ -38,7 +43,7 @@ from a session file is canonicalized and required to be an existing directory
 before it is used as the resume command's cwd; otherwise the provider CLI
 launches in the inherited directory, so a hostile file cannot redirect where it
 runs. Configuration bounds (`preview_turns`, `max_file_bytes`) are clamped to
-hard ceilings on load. No credentials, API keys, routing, proxying, telemetry, or
+hard ceilings on load. No credential-store access, routing, proxying, telemetry, or
 background daemons are involved. The fake provider is gated behind `AURYN_FAKE` so
 synthetic data never appears in normal use.
 
@@ -61,5 +66,5 @@ synthetic data never appears in normal use.
 ### Convenience-first access
 
 * Good, because slightly less code.
-* Bad, because shell spawning and cache writes reintroduce exactly the risks the
-  product promises to avoid.
+* Bad, because shell spawning and writes to provider storage violate the trust
+  boundary. Auryn-owned caching is addressed separately in ADR-009.

@@ -121,12 +121,22 @@ Configuration is a TOML file stored in the platform configuration directory
 `%APPDATA%\Auryn\` on Windows). All settings have defaults, so a missing file is
 never an error. See `docs/configuration.md`.
 
+The interactive UI opens before conversation indexing starts. A local SQLite
+cache restores session metadata and bounded previews while a background worker
+refreshes new or changed conversations. Set `cache_enabled = false` to disable
+persistence. See `docs/configuration.md` for cache locations and removal.
+
 ## Security
 
 Auryn treats session files as untrusted input, bounds file sizes, tolerates
 malformed content, and never executes commands found in session metadata. It
 spawns provider commands directly, never through a shell. See `SECURITY.md` and
 `docs/adr/0007-security-model.md`.
+
+The session cache is unencrypted and can contain sensitive conversation text.
+On Unix, its directory is restricted to the owner (`0700`) and its database to
+owner read/write (`0600`). These permissions do not protect against programs
+running as your account or an administrator.
 
 ## Documentation
 
