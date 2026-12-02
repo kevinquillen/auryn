@@ -7,7 +7,7 @@
 //! scrolling -- is unit-testable without a real terminal.
 
 use crate::models::{ProviderKind, Session};
-use crate::search::Filter;
+use crate::search::{Filter, SearchIndex};
 
 /// Number of sessions shown per page in the list view.
 pub const PAGE_SIZE: usize = 25;
@@ -26,6 +26,7 @@ pub enum Mode {
 pub struct TuiState {
     /// Every scanned session, unfiltered, in recency order.
     sessions: Vec<Session>,
+    search_index: SearchIndex,
     /// Indices into `sessions` that pass the active filter, in display order.
     visible: Vec<usize>,
     /// Selected position within `visible` (not into `sessions`).
@@ -45,6 +46,7 @@ impl TuiState {
     /// Builds initial state from a scanned session list.
     pub fn new(sessions: Vec<Session>) -> Self {
         let mut state = TuiState {
+            search_index: SearchIndex::new(&sessions),
             sessions,
             visible: Vec::new(),
             selected: 0,
@@ -65,6 +67,7 @@ impl TuiState {
     pub fn set_sessions(&mut self, sessions: Vec<Session>) {
         let previous_id = self.selected_session().map(|s| s.id.clone());
         let previous_scroll = self.preview_scroll;
+        self.search_index.replace(&self.sessions, &sessions);
         self.sessions = sessions;
         self.recompute_visible();
         if let Some(id) = previous_id
@@ -87,13 +90,17 @@ impl TuiState {
             .collect();
         for session in sessions {
             if let Some(&index) = positions.get(&session.id) {
+                self.search_index
+                    .update(Some(&self.sessions[index]), &session);
                 self.sessions[index] = session;
             } else {
+                self.search_index.update(None, &session);
                 positions.insert(session.id.clone(), self.sessions.len());
                 self.sessions.push(session);
             }
         }
         crate::app::App::normalize_sessions(&mut self.sessions);
+        self.search_index.retain(&self.sessions);
         self.recompute_visible();
         if let Some(id) = previous_id
             && let Some(pos) = self.visible.iter().position(|&i| self.sessions[i].id == id)
@@ -106,7 +113,7 @@ impl TuiState {
     /// Recomputes the visible set from the current filter and clamps selection.
     /// Visible sessions are ranked best-match-first when a text query is active.
     fn recompute_visible(&mut self) {
-        self.visible = self.filter.rank_indices(&self.sessions);
+        self.visible = self.search_index.rank_indices(&self.sessions, &self.filter);
         if self.selected >= self.visible.len() {
             self.selected = self.visible.len().saturating_sub(1);
         }
