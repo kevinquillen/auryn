@@ -22,6 +22,14 @@ recency order.
 
 All matching is case-insensitive.
 
+The TUI prepares metadata and lowercase preview text when sessions load, then
+reuses those fields across queries. Background batches and refreshed snapshots
+update searchable fields only when their source values change and remove entries
+for sessions dropped from the list. Query terms are prepared once per search;
+empty and provider-only filters preserve incoming order without scoring or sorting.
+The prepared fields add an in-memory copy of preview text and metadata and do
+not expand what is persisted in SQLite. Search still covers bounded previews.
+
 ## Command line
 
 ```bash
@@ -45,9 +53,17 @@ Press `/` to open the command line, then type a slash command:
 A `/` entry whose first word is not a known command is treated as a quick filter,
 so `/drupal` filters by "drupal". Press P to cycle the provider filter directly.
 
-The visible list re-ranks as you type, with the best matches first.
+Press Enter to apply the query, with the best matches first.
 
 ## Future work
 
 Regular expressions, boolean queries, and a persistent full-text index are
 possible future enhancements behind the same search API.
+
+## Measuring performance
+
+Run `cargo bench --bench search` to compare preparing fields per query with
+reusing the interactive index over 10,000 synthetic sessions. The benchmark
+checks result parity and reports index preparation time and average query time.
+Set `AURYN_BENCH_SESSIONS` to change the session count. Timings are informational;
+automated tests check behavior without timing thresholds.

@@ -33,6 +33,9 @@ auryn config edit    # open the config file in $EDITOR (or $VISUAL)
 ## Settings
 
 ```toml
+# Persist session metadata and bounded previews for faster interactive startup.
+cache_enabled = true
+
 # Number of recent conversational turns kept per session preview.
 preview_turns = 6
 
@@ -60,6 +63,39 @@ Auryn does not break an older one.
 `preview_turns` and `max_file_bytes` are clamped to hard ceilings when the
 configuration is loaded (100 turns and 256 MiB respectively), so an unreasonable
 value cannot drive heavy CPU or memory use during scanning.
+
+## Session cache
+
+Interactive startup and refresh run indexing on a background worker. Cached
+sessions appear first, and new or changed conversations are added in batches.
+Unchanged conversation files are not reparsed. Provider supporting files, such
+as Copilot's `workspace.yaml` and Gemini's `.project_root`, are also checked for
+changes. Parser versions, configuration, and resolved provider roots separate
+cache entries. Deleted sources are removed after indexing confirms they no
+longer exist. A cached session can briefly be stale while refresh is running.
+
+The SQLite database lives in the platform cache directory:
+
+| Platform | Default path |
+| --- | --- |
+| Linux | `~/.cache/auryn/sessions.sqlite3` |
+| macOS | `~/Library/Caches/Auryn/sessions.sqlite3` |
+| Windows | `%LOCALAPPDATA%\Auryn\cache\sessions.sqlite3` |
+
+Linux honors `XDG_CACHE_HOME`. The cache contains session metadata, source paths,
+file fingerprints, and bounded conversation previews. It does not contain full
+transcript copies. Preview content may still include secrets pasted into a
+conversation; see `SECURITY.md` for the access limitations.
+
+Set `cache_enabled = false` to prevent reading or writing this database. The UI
+still indexes in the background. Disabling caching does not erase an existing
+cache. To remove cached content, close all Auryn instances and delete the Auryn
+cache directory shown above. A later launch recreates it if caching is enabled.
+Deleting cache files does not guarantee secure erasure from backups or storage.
+
+A missing or corrupt database is rebuilt. If the cache cannot be opened or
+updated, Auryn continues scanning without persistence and shows a status
+message. Non-interactive commands continue reading provider files directly.
 
 ## Environment overrides
 
