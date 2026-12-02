@@ -11,6 +11,17 @@ use std::process::Command;
 
 use chrono::{DateTime, Utc};
 
+/// Visits recent sources first without reading their conversation contents.
+pub(crate) fn sort_by_modified(paths: &mut [std::path::PathBuf]) {
+    paths.sort_by_cached_key(|path| {
+        std::cmp::Reverse(
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok(),
+        )
+    });
+}
+
 /// Sets `command`'s working directory to `project_path`, but only when it is an
 /// existing directory that canonicalizes successfully. The project path comes
 /// from untrusted session files, so a missing, non-directory, or unresolvable

@@ -64,12 +64,42 @@ impl TuiState {
     /// filter and keeping the selection on the same session id when possible.
     pub fn set_sessions(&mut self, sessions: Vec<Session>) {
         let previous_id = self.selected_session().map(|s| s.id.clone());
+        let previous_scroll = self.preview_scroll;
         self.sessions = sessions;
         self.recompute_visible();
         if let Some(id) = previous_id
             && let Some(pos) = self.visible.iter().position(|&i| self.sessions[i].id == id)
         {
             self.selected = pos;
+            self.preview_scroll = previous_scroll;
+        }
+    }
+
+    /// Merges indexing batches without interrupting selection or preview scrolling.
+    pub fn merge_sessions(&mut self, sessions: Vec<Session>) {
+        let previous_id = self.selected_session().map(|s| s.id.clone());
+        let previous_scroll = self.preview_scroll;
+        let mut positions: std::collections::HashMap<String, usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| (session.id.clone(), index))
+            .collect();
+        for session in sessions {
+            if let Some(&index) = positions.get(&session.id) {
+                self.sessions[index] = session;
+            } else {
+                positions.insert(session.id.clone(), self.sessions.len());
+                self.sessions.push(session);
+            }
+        }
+        crate::app::App::normalize_sessions(&mut self.sessions);
+        self.recompute_visible();
+        if let Some(id) = previous_id
+            && let Some(pos) = self.visible.iter().position(|&i| self.sessions[i].id == id)
+        {
+            self.selected = pos;
+            self.preview_scroll = previous_scroll;
         }
     }
 
@@ -503,6 +533,24 @@ mod tests {
             session("Alpha Notes", ProviderKind::Claude, &[]),
         ]);
         assert_eq!(state.selected_session().unwrap().id, id);
+    }
+
+    #[test]
+    fn indexing_batches_update_records_and_preserve_filter_selection_and_scroll() {
+        let mut state = sample();
+        state.set_provider_filter(Some(ProviderKind::Codex));
+        state.scroll_preview_down(3);
+        let mut updated = session("Service Setup", ProviderKind::Codex, &["updated preview"]);
+        updated.message_count = 42;
+        state.merge_sessions(vec![
+            updated,
+            session("Another session", ProviderKind::Claude, &[]),
+        ]);
+        assert_eq!(state.total_count(), 4);
+        assert_eq!(state.visible_count(), 1);
+        assert_eq!(state.selected_session().unwrap().message_count, 42);
+        assert_eq!(state.preview_scroll(), 3);
+        assert_eq!(state.filter().provider, Some(ProviderKind::Codex));
     }
 
     #[test]

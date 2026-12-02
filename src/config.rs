@@ -31,6 +31,8 @@ const MAX_FILE_BYTES_CAP: u64 = 256 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Persist session metadata and previews between interactive launches.
+    pub cache_enabled: bool,
     /// How many recent turns to retain per session preview.
     pub preview_turns: usize,
     /// Maximum bytes Auryn will read from any single session file.
@@ -42,6 +44,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         AppConfig {
+            cache_enabled: true,
             preview_turns: DEFAULT_PREVIEW_TURNS,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             providers: ProvidersConfig::default(),

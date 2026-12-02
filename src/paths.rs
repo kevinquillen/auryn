@@ -31,3 +31,8 @@ pub fn config_dir() -> Result<PathBuf> {
 pub fn config_file() -> Result<PathBuf> {
     Ok(config_dir()?.join("config.toml"))
 }
+
+/// Absolute path to the disposable session index.
+pub fn cache_file() -> Result<PathBuf> {
+    Ok(project_dirs()?.cache_dir().join("sessions.sqlite3"))
+}

@@ -24,12 +24,14 @@ use directories::BaseDirs;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::cache::SessionCache;
 use crate::config::{AppConfig, ProviderSettings};
 use crate::errors::{AurynError, Result};
 use crate::models::{MessagePreview, ProviderKind, Role, Session};
 use crate::providers::Provider;
 use crate::providers::util::{
-    apply_working_dir, max_opt, min_opt, normalize_whitespace, parse_timestamp, truncate_chars,
+    apply_working_dir, max_opt, min_opt, normalize_whitespace, parse_timestamp, sort_by_modified,
+    truncate_chars,
 };
 
 /// Environment override for the scan root, used for tests and non-standard
@@ -91,13 +93,31 @@ impl Provider for CopilotProvider {
     }
 
     fn scan(&self, config: &AppConfig) -> Result<Vec<Session>> {
+        self.scan_cached(config, &mut SessionCache::disabled())
+    }
+
+    fn scan_cached(
+        &self,
+        config: &AppConfig,
+        cache: &mut SessionCache<'_>,
+    ) -> Result<Vec<Session>> {
         let root = match &self.root {
             Some(root) if root.is_dir() => root,
             _ => return Ok(Vec::new()),
         };
         let mut sessions = Vec::new();
-        for dir in session_dirs(root) {
-            if let Some(session) = parse_session(&dir, config) {
+        let mut dirs = session_dirs(root);
+        sort_by_modified(&mut dirs);
+        for dir in dirs {
+            if cache.cancelled() {
+                return Ok(sessions);
+            }
+            if let Some(session) = cache.parse(
+                ProviderKind::Copilot,
+                &dir.join("events.jsonl"),
+                &[dir.join("workspace.yaml")],
+                || parse_session(&dir, config),
+            ) {
                 sessions.push(session);
             }
         }
