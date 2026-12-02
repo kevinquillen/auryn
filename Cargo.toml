@@ -28,3 +28,7 @@ toml = "1.1.2"
 
 [dev-dependencies]
 tempfile = "3.27"
+
+[[bench]]
+name = "search"
+harness = false

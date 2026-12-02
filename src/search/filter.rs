@@ -10,6 +10,8 @@
 
 use fuzzy_matcher::skim::SkimMatcherV2;
 
+use super::index::SearchFields;
+use super::score::PreparedQuery;
 use crate::models::{ProviderKind, Session};
 use crate::search::score;
 
@@ -52,38 +54,54 @@ impl Filter {
 
     /// Tests a single session against this filter.
     pub fn matches(&self, session: &Session) -> bool {
-        self.score(session, &score::matcher()).is_some()
+        if !self.matches_provider(session) {
+            return false;
+        }
+        let query = PreparedQuery::new(self.text.as_deref().unwrap_or_default());
+        if query.is_empty() {
+            return true;
+        }
+        let fields = SearchFields::new(session);
+        query
+            .score(&fields.metadata, &fields.content, &score::matcher())
+            .is_some()
     }
 
-    /// Scores a session against this filter, or `None` if it does not match.
-    /// The provider restriction is a hard gate; the text query contributes the
-    /// fuzzy score used for ranking.
-    fn score(&self, session: &Session, matcher: &SkimMatcherV2) -> Option<i64> {
-        if let Some(provider) = self.provider
-            && session.provider != provider
-        {
-            return None;
-        }
-        match &self.text {
-            None => Some(0),
-            Some(query) => score::score(
-                &metadata_text(session),
-                &content_text(session),
-                query,
-                matcher,
-            ),
-        }
+    fn matches_provider(&self, session: &Session) -> bool {
+        self.provider
+            .is_none_or(|provider| session.provider == provider)
     }
 
     /// Returns the indices of matching sessions, ranked best-match-first. Ties
     /// (including the no-text case, where every score is equal) preserve the
     /// input order via a stable sort.
     pub fn rank_indices(&self, sessions: &[Session]) -> Vec<usize> {
+        self.rank_indices_with(sessions, |session, query, matcher| {
+            let fields = SearchFields::new(session);
+            query.score(&fields.metadata, &fields.content, matcher)
+        })
+    }
+
+    /// Shares provider gating, query preparation, and stable ranking across search paths.
+    pub(super) fn rank_indices_with(
+        &self,
+        sessions: &[Session],
+        mut score_session: impl FnMut(&Session, &PreparedQuery<'_>, &SkimMatcherV2) -> Option<i64>,
+    ) -> Vec<usize> {
+        let query = PreparedQuery::new(self.text.as_deref().unwrap_or_default());
+        if query.is_empty() {
+            return sessions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, session)| self.matches_provider(session).then_some(index))
+                .collect();
+        }
         let matcher = score::matcher();
         let mut scored: Vec<(usize, i64)> = sessions
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| self.score(s, &matcher).map(|sc| (i, sc)))
+            .filter(|(_, session)| self.matches_provider(session))
+            .filter_map(|(i, session)| score_session(session, &query, &matcher).map(|sc| (i, sc)))
             .collect();
         scored.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
         scored.into_iter().map(|(i, _)| i).collect()
@@ -98,29 +116,6 @@ impl Filter {
             .map(|i| slots[i].take().expect("each index taken once"))
             .collect()
     }
-}
-
-/// Builds the metadata blob (name, provider, project path) matched fuzzily.
-fn metadata_text(session: &Session) -> String {
-    let mut parts: Vec<String> = vec![
-        session.session_name.clone(),
-        session.provider.display_name().to_string(),
-        session.provider.as_str().to_string(),
-    ];
-    if let Some(path) = &session.project_path {
-        parts.push(path.to_string_lossy().into_owned());
-    }
-    parts.join("\n")
-}
-
-/// Builds the lowercased conversation-content blob matched as a substring.
-fn content_text(session: &Session) -> String {
-    session
-        .preview_messages
-        .iter()
-        .map(|m| m.content.to_lowercase())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[cfg(test)]

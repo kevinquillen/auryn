@@ -33,19 +33,46 @@ pub fn matcher() -> SkimMatcherV2 {
 /// Returns `None` if any term matches neither, `Some(0)` for an empty query,
 /// and otherwise the summed score (higher is a better match).
 pub fn score(metadata: &str, content: &str, query: &str, matcher: &SkimMatcherV2) -> Option<i64> {
-    let mut total = 0;
-    let mut matched_any = false;
-    for term in query.split_whitespace() {
-        matched_any = true;
-        if let Some(term_score) = matcher.fuzzy_match(metadata, term) {
-            total += term_score;
-        } else if content.contains(&term.to_lowercase()) {
-            total += CONTENT_SCORE;
-        } else {
-            return None;
+    PreparedQuery::new(query).score(metadata, content, matcher)
+}
+
+/// Prepares case-preserving fuzzy terms and lowercase substring terms once per query.
+pub(super) struct PreparedQuery<'a> {
+    terms: Vec<(&'a str, String)>,
+}
+
+impl<'a> PreparedQuery<'a> {
+    pub(super) fn new(query: &'a str) -> Self {
+        Self {
+            terms: query
+                .split_whitespace()
+                .map(|term| (term, term.to_lowercase()))
+                .collect(),
         }
     }
-    if matched_any { Some(total) } else { Some(0) }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    pub(super) fn score(
+        &self,
+        metadata: &str,
+        content: &str,
+        matcher: &SkimMatcherV2,
+    ) -> Option<i64> {
+        let mut total = 0;
+        for (term, lowercase) in &self.terms {
+            if let Some(term_score) = matcher.fuzzy_match(metadata, term) {
+                total += term_score;
+            } else if content.contains(lowercase) {
+                total += CONTENT_SCORE;
+            } else {
+                return None;
+            }
+        }
+        Some(total)
+    }
 }
 
 #[cfg(test)]
