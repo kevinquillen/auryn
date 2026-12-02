@@ -23,12 +23,14 @@ use chrono::{DateTime, Utc};
 use directories::BaseDirs;
 use serde_json::Value;
 
+use crate::cache::SessionCache;
 use crate::config::{AppConfig, ProviderSettings};
 use crate::errors::{AurynError, Result};
 use crate::models::{MessagePreview, ProviderKind, Role, Session};
 use crate::providers::Provider;
 use crate::providers::util::{
-    apply_working_dir, max_opt, min_opt, normalize_whitespace, parse_timestamp, truncate_chars,
+    apply_working_dir, max_opt, min_opt, normalize_whitespace, parse_timestamp, sort_by_modified,
+    truncate_chars,
 };
 
 /// Environment override for the scan root, used for tests and non-standard
@@ -91,6 +93,14 @@ impl Provider for ClaudeProvider {
     }
 
     fn scan(&self, config: &AppConfig) -> Result<Vec<Session>> {
+        self.scan_cached(config, &mut SessionCache::disabled())
+    }
+
+    fn scan_cached(
+        &self,
+        config: &AppConfig,
+        cache: &mut SessionCache<'_>,
+    ) -> Result<Vec<Session>> {
         let root = match &self.root {
             Some(root) if root.is_dir() => root,
             // A missing root is normal (e.g. Claude Code not installed); it is
@@ -99,9 +109,18 @@ impl Provider for ClaudeProvider {
         };
 
         let mut sessions = Vec::new();
-        for project in read_subdirs(root) {
-            for file in session_files(&project) {
-                if let Some(session) = parse_session(&file, config) {
+        let mut projects = read_subdirs(root);
+        sort_by_modified(&mut projects);
+        for project in projects {
+            let mut files = session_files(&project);
+            sort_by_modified(&mut files);
+            for file in files {
+                if cache.cancelled() {
+                    return Ok(sessions);
+                }
+                if let Some(session) = cache.parse(ProviderKind::Claude, &file, &[], || {
+                    parse_session(&file, config)
+                }) {
                     sessions.push(session);
                 }
             }

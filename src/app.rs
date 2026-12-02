@@ -8,6 +8,7 @@
 use std::cmp::Ordering;
 use std::process::Command;
 
+use crate::cache::SessionCache;
 use crate::config::AppConfig;
 use crate::errors::{AurynError, Result};
 use crate::export::Transcript;
@@ -50,17 +51,52 @@ impl App {
     /// error is collected and returned alongside the sessions that did load, so
     /// the caller can surface partial failures without losing good data.
     pub fn scan_all(&self) -> ScanOutcome {
+        self.scan_cached(&mut SessionCache::disabled())
+    }
+
+    /// Scans incrementally using the provided index and progress callback.
+    pub fn scan_cached(&self, cache: &mut SessionCache<'_>) -> ScanOutcome {
         let mut sessions = Vec::new();
         let mut errors = Vec::new();
         for provider in &self.providers {
-            match provider.scan(&self.config) {
+            if cache.cancelled() {
+                break;
+            }
+            match provider.scan_cached(&self.config, cache) {
                 Ok(mut found) => sessions.append(&mut found),
                 Err(err) => errors.push((provider.display_name(), err)),
             }
         }
-        sort_by_recency(&mut sessions);
-        dedup_by_id(&mut sessions);
+        Self::normalize_sessions(&mut sessions);
         ScanOutcome { sessions, errors }
+    }
+
+    /// Separates cache entries by parser version, settings, and resolved roots.
+    pub fn cache_scope(&self) -> Result<String> {
+        let roots: Vec<_> = self
+            .providers
+            .iter()
+            .map(|provider| {
+                (
+                    provider.kind(),
+                    provider
+                        .default_root()
+                        .and_then(|root| std::path::absolute(root).ok()),
+                )
+            })
+            .collect();
+        Ok(serde_json::to_string(&(
+            env!("CARGO_PKG_VERSION"),
+            1,
+            &self.config,
+            roots,
+        ))?)
+    }
+
+    pub(crate) fn normalize_sessions(sessions: &mut Vec<Session>) {
+        providers::normalize_sessions(sessions);
+        sort_by_recency(sessions);
+        dedup_by_id(sessions);
     }
 
     /// Scans every provider and applies `filter`, returning the sorted matches.
@@ -209,5 +245,19 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         let ids: Vec<_> = sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["dup", "unique"]);
+    }
+
+    #[test]
+    fn cached_snapshots_apply_gemini_fork_collapsing_without_affecting_other_providers() {
+        let mut older = session("older fork", Some(100));
+        older.provider = ProviderKind::Gemini;
+        older.date_began = Some(Utc.timestamp_opt(50, 0).unwrap());
+        let mut newer = older.clone();
+        newer.id = "newer fork".to_string();
+        newer.date_last_used = Some(Utc.timestamp_opt(200, 0).unwrap());
+        let other = session("other provider", Some(150));
+        let mut sessions = vec![older, newer.clone(), other.clone()];
+        App::normalize_sessions(&mut sessions);
+        assert_eq!(sessions, vec![newer, other]);
     }
 }

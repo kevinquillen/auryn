@@ -16,6 +16,7 @@ pub(crate) mod util;
 
 use std::process::Command;
 
+use crate::cache::SessionCache;
 use crate::config::AppConfig;
 use crate::errors::Result;
 use crate::models::{MessagePreview, ProviderKind, Session};
@@ -39,6 +40,15 @@ pub trait Provider {
     /// sizes, and never execute content found inside them.
     fn scan(&self, config: &AppConfig) -> Result<Vec<Session>>;
 
+    /// Discovers sessions with an optional persistent index and progress sink.
+    fn scan_cached(
+        &self,
+        config: &AppConfig,
+        _cache: &mut SessionCache<'_>,
+    ) -> Result<Vec<Session>> {
+        self.scan(config)
+    }
+
     /// Builds the native command that resumes `session`. Implementations must
     /// construct the command argument-by-argument and never invoke a shell.
     fn resume_command(&self, session: &Session, config: &AppConfig) -> Result<Command>;
@@ -48,6 +58,15 @@ pub trait Provider {
     /// retains every readable turn. Implementations re-read the session's
     /// `source_path` and apply the same untrusted-input safeguards as `scan`.
     fn read_messages(&self, session: &Session, config: &AppConfig) -> Result<Vec<MessagePreview>>;
+}
+
+/// Applies native list rules to snapshots and batches as well as scanned results.
+pub(crate) fn normalize_sessions(sessions: &mut Vec<Session>) {
+    let (gemini, others): (Vec<_>, Vec<_>) = std::mem::take(sessions)
+        .into_iter()
+        .partition(|session| session.provider == ProviderKind::Gemini);
+    sessions.extend(others);
+    sessions.extend(gemini::collapse_forks(gemini));
 }
 
 /// Builds the set of active providers for the given configuration.

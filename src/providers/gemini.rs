@@ -38,12 +38,14 @@ use chrono::{DateTime, Utc};
 use directories::BaseDirs;
 use serde_json::Value;
 
+use crate::cache::SessionCache;
 use crate::config::{AppConfig, ProviderSettings};
 use crate::errors::{AurynError, Result};
 use crate::models::{MessagePreview, ProviderKind, Role, Session};
 use crate::providers::Provider;
 use crate::providers::util::{
-    apply_working_dir, max_opt, min_opt, normalize_whitespace, parse_timestamp, truncate_chars,
+    apply_working_dir, max_opt, min_opt, normalize_whitespace, parse_timestamp, sort_by_modified,
+    truncate_chars,
 };
 
 /// Environment override for the scan root.
@@ -104,20 +106,40 @@ impl Provider for GeminiProvider {
     }
 
     fn scan(&self, config: &AppConfig) -> Result<Vec<Session>> {
+        self.scan_cached(config, &mut SessionCache::disabled())
+    }
+
+    fn scan_cached(
+        &self,
+        config: &AppConfig,
+        cache: &mut SessionCache<'_>,
+    ) -> Result<Vec<Session>> {
         let root = match &self.root {
             Some(root) if root.is_dir() => root,
             _ => return Ok(Vec::new()),
         };
 
         let mut sessions = Vec::new();
-        for project_dir in subdirs(root) {
+        let mut projects = subdirs(root);
+        sort_by_modified(&mut projects);
+        for project_dir in projects {
             let chats = project_dir.join("chats");
             if !chats.is_dir() {
                 continue;
             }
             let project_root = read_project_root(&project_dir);
-            for file in jsonl_files(&chats) {
-                if let Some(session) = parse_session(&file, project_root.as_deref(), config) {
+            let mut files = jsonl_files(&chats);
+            sort_by_modified(&mut files);
+            for file in files {
+                if cache.cancelled() {
+                    return Ok(collapse_forks(sessions));
+                }
+                if let Some(session) = cache.parse(
+                    ProviderKind::Gemini,
+                    &file,
+                    &[project_dir.join(".project_root")],
+                    || parse_session(&file, project_root.as_deref(), config),
+                ) {
                     sessions.push(session);
                 }
             }
@@ -190,7 +212,7 @@ fn collect_messages(path: &Path, config: &AppConfig) -> Result<Vec<MessagePrevie
 /// resumes pile up near-identical entries. Sessions in the same project whose
 /// start time falls within the same second are treated as one lineage, keeping
 /// only the most recently used. Sessions without a start time are left as-is.
-fn collapse_forks(sessions: Vec<Session>) -> Vec<Session> {
+pub(crate) fn collapse_forks(sessions: Vec<Session>) -> Vec<Session> {
     use std::collections::HashMap;
     let mut newest: HashMap<(String, i64), Session> = HashMap::new();
     let mut ungrouped: Vec<Session> = Vec::new();
