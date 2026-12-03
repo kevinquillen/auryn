@@ -33,9 +33,10 @@ disagrees with the release tag can never ship.
 pull request; only the tag is pushed directly, which branch protection does not
 restrict.
 
-1. On a branch, bump the `version` in `Cargo.toml` and move the relevant
-   `CHANGELOG.md` entries into a new dated section. Open a pull request and merge
-   it.
+1. On a branch, bump the `version` in `Cargo.toml`, run `cargo check` to update
+   the package version in `Cargo.lock`, and move the relevant `CHANGELOG.md`
+   entries into a new dated section. Commit both Cargo files and the changelog,
+   then open a pull request and merge it.
 2. Tag the merged commit on `main` and push the tag:
 
    ```bash
