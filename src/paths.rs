@@ -24,6 +24,9 @@ pub fn project_dirs() -> Result<ProjectDirs> {
 
 /// Absolute path to the configuration directory, creating nothing.
 pub fn config_dir() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("AURYN_CONFIG_DIR").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
     Ok(project_dirs()?.config_dir().to_path_buf())
 }
 
@@ -34,5 +37,8 @@ pub fn config_file() -> Result<PathBuf> {
 
 /// Absolute path to the disposable session index.
 pub fn cache_file() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("AURYN_CACHE_DIR").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path).join("sessions.sqlite3"));
+    }
     Ok(project_dirs()?.cache_dir().join("sessions.sqlite3"))
 }
