@@ -16,6 +16,7 @@ use std::process::Command;
 use chrono::{DateTime, TimeZone, Utc};
 use serde::Deserialize;
 
+use crate::cache::SessionCache;
 use crate::config::AppConfig;
 use crate::errors::Result;
 use crate::models::{MessagePreview, ProviderKind, Role, Session};
@@ -55,9 +56,17 @@ impl FakeProvider {
     /// Reads and normalizes every JSON session file under `dir`, skipping any
     /// file that is too large or fails to parse so a single corrupt fixture
     /// cannot break discovery.
-    fn scan_dir(&self, dir: &PathBuf, config: &AppConfig) -> Result<Vec<Session>> {
-        let mut sessions = Vec::new();
+    fn visit_dir(
+        &self,
+        dir: &PathBuf,
+        config: &AppConfig,
+        cache: &SessionCache<'_>,
+        visit: &mut dyn FnMut(Session),
+    ) -> Result<()> {
         for entry in std::fs::read_dir(dir)? {
+            if cache.cancelled() {
+                break;
+            }
             let entry = match entry {
                 Ok(e) => e,
                 Err(_) => continue,
@@ -82,9 +91,9 @@ impl FakeProvider {
                 Ok(p) => p,
                 Err(_) => continue, // Ignore malformed content safely.
             };
-            sessions.push(parsed.into_session(path, config.preview_turns));
+            visit(parsed.into_session(path, config.preview_turns));
         }
-        Ok(sessions)
+        Ok(())
     }
 }
 
@@ -102,9 +111,30 @@ impl crate::providers::Provider for FakeProvider {
     }
 
     fn scan(&self, config: &AppConfig) -> Result<Vec<Session>> {
+        let mut sessions = Vec::new();
+        self.visit_sessions(config, &mut SessionCache::disabled(), &mut |session| {
+            sessions.push(session)
+        })?;
+        Ok(sessions)
+    }
+
+    fn visit_sessions(
+        &self,
+        config: &AppConfig,
+        cache: &mut SessionCache<'_>,
+        visit: &mut dyn FnMut(Session),
+    ) -> Result<()> {
         match &self.root {
-            Some(dir) if dir.is_dir() => self.scan_dir(dir, config),
-            _ => Ok(builtin_sessions(config.preview_turns)),
+            Some(dir) if dir.is_dir() => self.visit_dir(dir, config, cache, visit),
+            _ => {
+                for session in builtin_sessions(config.preview_turns) {
+                    if cache.cancelled() {
+                        break;
+                    }
+                    visit(session);
+                }
+                Ok(())
+            }
         }
     }
 

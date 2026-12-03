@@ -108,26 +108,36 @@ impl Provider for CodexProvider {
         config: &AppConfig,
         cache: &mut SessionCache<'_>,
     ) -> Result<Vec<Session>> {
+        let mut sessions = Vec::new();
+        self.visit_sessions(config, cache, &mut |session| sessions.push(session))?;
+        Ok(sessions)
+    }
+
+    fn visit_sessions(
+        &self,
+        config: &AppConfig,
+        cache: &mut SessionCache<'_>,
+        visit: &mut dyn FnMut(Session),
+    ) -> Result<()> {
         let root = match &self.root {
             Some(root) if root.is_dir() => root,
-            _ => return Ok(Vec::new()),
+            _ => return Ok(()),
         };
         let mut files = Vec::new();
         collect_jsonl(root, MAX_DEPTH, &mut files);
         sort_by_modified(&mut files);
 
-        let mut sessions = Vec::new();
         for file in files {
             if cache.cancelled() {
-                return Ok(sessions);
+                return Ok(());
             }
             if let Some(session) = cache.parse(ProviderKind::Codex, &file, &[], || {
                 parse_session(&file, config)
             }) {
-                sessions.push(session);
+                visit(session);
             }
         }
-        Ok(sessions)
+        Ok(())
     }
 
     fn resume_command(&self, session: &Session, _config: &AppConfig) -> Result<Command> {

@@ -101,16 +101,26 @@ impl Provider for CopilotProvider {
         config: &AppConfig,
         cache: &mut SessionCache<'_>,
     ) -> Result<Vec<Session>> {
+        let mut sessions = Vec::new();
+        self.visit_sessions(config, cache, &mut |session| sessions.push(session))?;
+        Ok(sessions)
+    }
+
+    fn visit_sessions(
+        &self,
+        config: &AppConfig,
+        cache: &mut SessionCache<'_>,
+        visit: &mut dyn FnMut(Session),
+    ) -> Result<()> {
         let root = match &self.root {
             Some(root) if root.is_dir() => root,
-            _ => return Ok(Vec::new()),
+            _ => return Ok(()),
         };
-        let mut sessions = Vec::new();
         let mut dirs = session_dirs(root);
         sort_by_modified(&mut dirs);
         for dir in dirs {
             if cache.cancelled() {
-                return Ok(sessions);
+                return Ok(());
             }
             if let Some(session) = cache.parse(
                 ProviderKind::Copilot,
@@ -118,10 +128,10 @@ impl Provider for CopilotProvider {
                 &[dir.join("workspace.yaml")],
                 || parse_session(&dir, config),
             ) {
-                sessions.push(session);
+                visit(session);
             }
         }
-        Ok(sessions)
+        Ok(())
     }
 
     fn resume_command(&self, session: &Session, _config: &AppConfig) -> Result<Command> {

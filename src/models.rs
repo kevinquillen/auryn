@@ -128,6 +128,14 @@ pub struct Session {
 }
 
 impl Session {
+    /// Orders sessions by recency, placing unknown dates last and breaking ties by name.
+    pub(crate) fn compare_recency(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .date_last_used
+            .cmp(&self.date_last_used)
+            .then_with(|| self.session_name.cmp(&other.session_name))
+    }
+
     /// Builds the Auryn-stable id from a provider and its native session id.
     pub fn make_id(provider: ProviderKind, provider_session_id: &str) -> String {
         format!("{}:{}", provider.as_str(), provider_session_id)

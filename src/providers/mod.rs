@@ -49,6 +49,23 @@ pub trait Provider {
         self.scan(config)
     }
 
+    /// Visits owned sessions as they are parsed. Providers override this to avoid
+    /// collecting their history; the default preserves compatibility with scan-only providers.
+    fn visit_sessions(
+        &self,
+        config: &AppConfig,
+        cache: &mut SessionCache<'_>,
+        visit: &mut dyn FnMut(Session),
+    ) -> Result<()> {
+        for session in self.scan_cached(config, cache)? {
+            if cache.cancelled() {
+                break;
+            }
+            visit(session);
+        }
+        Ok(())
+    }
+
     /// Builds the native command that resumes `session`. Implementations must
     /// construct the command argument-by-argument and never invoke a shell.
     fn resume_command(&self, session: &Session, config: &AppConfig) -> Result<Command>;
@@ -58,6 +75,29 @@ pub trait Provider {
     /// retains every readable turn. Implementations re-read the session's
     /// `source_path` and apply the same untrusted-input safeguards as `scan`.
     fn read_messages(&self, session: &Session, config: &AppConfig) -> Result<Vec<MessagePreview>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SessionGroup(ProviderKind, String, i64);
+
+/// Identifies sessions that native list rules present as a single conversation.
+pub(crate) fn session_group(session: &Session) -> Option<SessionGroup> {
+    if session.provider != ProviderKind::Gemini {
+        return None;
+    }
+    gemini::lineage_key(session)
+        .map(|(project, began)| SessionGroup(session.provider, project, began))
+}
+
+/// Chooses the same survivor as collecting and normalizing a complete scan.
+pub(crate) fn prefer_session(candidate: &Session, existing: &Session) -> bool {
+    if let Some(group) = session_group(candidate)
+        && Some(group) == session_group(existing)
+    {
+        candidate.date_last_used > existing.date_last_used
+    } else {
+        candidate.compare_recency(existing).is_lt()
+    }
 }
 
 /// Applies native list rules to snapshots and batches as well as scanned results.
