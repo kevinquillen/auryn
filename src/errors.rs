@@ -45,6 +45,9 @@ pub enum AurynError {
 
     #[error("failed to serialize JSON: {0}")]
     Json(#[from] serde_json::Error),
+
+    #[error("{0:#}")]
+    Query(#[from] anyhow::Error),
 }
 
 impl AurynError {

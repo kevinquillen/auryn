@@ -158,7 +158,8 @@ impl From<&Session> for SessionMetadata {
 }
 
 /// Chooses the reporting date, falling back to the other timestamp if absent.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum DateField {
     #[default]
     LastUsed,
@@ -166,6 +167,12 @@ pub enum DateField {
 }
 
 impl DateField {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LastUsed => "last-used",
+            Self::Began => "began",
+        }
+    }
     pub fn resolve(
         self,
         began: Option<DateTime<Utc>>,
@@ -174,6 +181,17 @@ impl DateField {
         match self {
             Self::LastUsed => used.or(began),
             Self::Began => began.or(used),
+        }
+    }
+}
+
+impl FromStr for DateField {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "last-used" => Ok(Self::LastUsed),
+            "began" => Ok(Self::Began),
+            _ => Err("expected last-used or began".to_string()),
         }
     }
 }
