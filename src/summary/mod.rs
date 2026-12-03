@@ -348,10 +348,12 @@ mod tests {
                             date.map(|date| period::bucket(date, group).unwrap().to_string())
                         }
                         GroupBy::Provider => Some(session.provider.as_str().to_string()),
-                        GroupBy::Project => session
-                            .project_path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().to_string()),
+                        GroupBy::Project => session.project_path.as_ref().map(|path| {
+                            path.components()
+                                .collect::<PathBuf>()
+                                .to_string_lossy()
+                                .into_owned()
+                        }),
                         GroupBy::None => Some("all".to_string()),
                         _ => unreachable!(),
                     };
@@ -414,6 +416,21 @@ mod tests {
         .unwrap();
         assert_eq!(report.totals.counts.session_count, 2);
         assert_eq!(report.totals.counts.message_count, 141);
+    }
+
+    #[test]
+    fn project_groups_combine_component_equivalent_paths_on_every_platform() {
+        let mut first = session(1);
+        first.project_path = Some("/project/./widget/".into());
+        let mut second = session(2);
+        second.project_path = Some("/project/widget".into());
+        let report =
+            Report::build(&store(&[first, second]), &Filter::none(), GroupBy::Project).unwrap();
+        assert_eq!(report.totals.counts.project_count, 1);
+        assert_eq!(report.buckets.len(), 1);
+        assert_eq!(report.buckets[0].counts.session_count, 2);
+        let key = PathBuf::from(report.buckets[0].key.as_ref().unwrap());
+        assert_eq!(key, PathBuf::from("/project/widget"));
     }
 
     #[test]
