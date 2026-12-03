@@ -81,5 +81,12 @@ preparation and per-batch timings isolate session-state updates.
 The history benchmark holds one session corpus plus its prepared search fields.
 It checks that incoming and changed conversations update the active filter.
 These measurements cover the UI's session and search state; they exclude file
-parsing, SQLite buffers, background-worker snapshots, and terminal rendering, so
+parsing, SQLite buffers, background-worker batches, and terminal rendering, so
 they are not a bound on the complete application's peak memory usage.
+
+Run `cargo bench --bench cache` to compare collecting an entire SQLite snapshot
+with streaming the same cached rows. It seeds 50,000 summaries outside the
+measured processes, checks session and preview byte totals, and reports replay
+time and Linux peak resident memory for each scenario. Set
+`AURYN_BENCH_SESSIONS` to change the history size. This isolates cache replay;
+it excludes UI state, prepared search fields, file discovery, and parsing.
