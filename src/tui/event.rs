@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::commands::{self, ParsedCommand};
 use super::state::{Mode, TuiState};
+use crate::summary::GroupBy;
 
 /// Lines the preview pane scrolls per page-scroll keystroke.
 const PREVIEW_PAGE: u16 = 5;
@@ -24,6 +25,7 @@ pub enum Action {
     Resume(String),
     /// Rescan providers and refresh the session list.
     Refresh,
+    Summarize(GroupBy),
 }
 
 /// Handles a single key event, mutating `state` and returning an [`Action`].
@@ -37,6 +39,10 @@ pub fn handle_key(state: &mut TuiState, key: KeyEvent) -> Action {
     if state.show_help() {
         state.dismiss_help();
         return Action::None;
+    }
+
+    if state.summary().is_some() && state.mode() == Mode::Normal {
+        return handle_summary(state, key);
     }
 
     match state.mode() {
@@ -74,6 +80,7 @@ fn handle_normal(state: &mut TuiState, key: KeyEvent) -> Action {
             Action::None
         }
         KeyCode::Char('r') | KeyCode::Char('R') => Action::Refresh,
+        KeyCode::Char('s') | KeyCode::Char('S') => Action::Summarize(GroupBy::Day),
         KeyCode::Char('d') | KeyCode::Char('D') => {
             state.toggle_details();
             Action::None
@@ -114,6 +121,37 @@ fn handle_normal(state: &mut TuiState, key: KeyEvent) -> Action {
     }
 }
 
+fn handle_summary(state: &mut TuiState, key: KeyEvent) -> Action {
+    let page = state.summary().map_or(20, |summary| summary.page_size());
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => state.close_summary(),
+        KeyCode::Up | KeyCode::Char('k') => state.scroll_summary(1, false),
+        KeyCode::Down | KeyCode::Char('j') => state.scroll_summary(1, true),
+        KeyCode::PageUp => state.scroll_summary(page, false),
+        KeyCode::PageDown => state.scroll_summary(page, true),
+        KeyCode::Char('u') if ctrl => state.scroll_summary(page, false),
+        KeyCode::Char('d') if ctrl => state.scroll_summary(page, true),
+        KeyCode::Home | KeyCode::Char('g') => state.summary_first(),
+        KeyCode::End | KeyCode::Char('G') => state.summary_last(),
+        KeyCode::Char('?') => state.toggle_help(),
+        KeyCode::Char('/') => state.enter_command(),
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            if let Some(summary) = state.summary()
+                && !summary.loading()
+            {
+                return Action::Summarize(summary.group());
+            }
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            state.close_summary();
+            return Action::Refresh;
+        }
+        _ => {}
+    }
+    Action::None
+}
+
 fn handle_command(state: &mut TuiState, key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Esc => {
@@ -141,6 +179,7 @@ fn handle_command(state: &mut TuiState, key: KeyEvent) -> Action {
 fn apply_command(state: &mut TuiState, parsed: ParsedCommand) -> Action {
     match parsed {
         ParsedCommand::Filter(text) => {
+            state.close_summary();
             state.set_text_filter(&text);
             if text.is_empty() {
                 state.set_status("Cleared text filter");
@@ -150,11 +189,13 @@ fn apply_command(state: &mut TuiState, parsed: ParsedCommand) -> Action {
             Action::None
         }
         ParsedCommand::Provider(provider) => {
+            state.close_summary();
             state.set_provider_filter(provider);
             announce_provider(state);
             Action::None
         }
         ParsedCommand::Clear => {
+            state.close_summary();
             state.clear_filters();
             state.set_status("Cleared all filters");
             Action::None
@@ -163,7 +204,11 @@ fn apply_command(state: &mut TuiState, parsed: ParsedCommand) -> Action {
             state.toggle_help();
             Action::None
         }
-        ParsedCommand::Refresh => Action::Refresh,
+        ParsedCommand::Refresh => {
+            state.close_summary();
+            Action::Refresh
+        }
+        ParsedCommand::Summarize(group) => Action::Summarize(group),
         ParsedCommand::Empty => Action::None,
         ParsedCommand::Invalid(message) => {
             state.set_status(message);
@@ -240,6 +285,72 @@ mod tests {
         );
         let action = handle_key(&mut state, key(KeyCode::Enter));
         assert_eq!(action, Action::Resume("claude:Alpha Notes".to_string()));
+    }
+
+    #[test]
+    fn summary_shortcuts_and_commands_request_the_expected_group() {
+        let mut state = sample();
+        assert_eq!(
+            handle_key(&mut state, key(KeyCode::Char('S'))),
+            Action::Summarize(GroupBy::Day)
+        );
+        state.enter_command();
+        for character in "summarize repo".chars() {
+            state.push_input(character);
+        }
+        assert_eq!(
+            handle_key(&mut state, key(KeyCode::Enter)),
+            Action::Summarize(GroupBy::Repo)
+        );
+        assert_eq!(state.visible_count(), 2);
+    }
+
+    #[test]
+    fn leaving_a_summary_preserves_the_filter_selection_and_preview_scroll() {
+        let mut state = sample();
+        state.set_provider_filter(Some(ProviderKind::Codex));
+        state.scroll_preview_down(4);
+        let selected = state.selected_session().unwrap().id.clone();
+        state.open_summary(GroupBy::Day, false);
+        assert_eq!(handle_key(&mut state, key(KeyCode::Enter)), Action::None);
+        handle_key(&mut state, key(KeyCode::Down));
+        handle_key(&mut state, key(KeyCode::PageDown));
+        assert_eq!(state.preview_scroll(), 4);
+        assert_eq!(handle_key(&mut state, key(KeyCode::Esc)), Action::None);
+        assert!(state.summary().is_none());
+        assert_eq!(state.filter().provider, Some(ProviderKind::Codex));
+        assert_eq!(state.selected_session().unwrap().id, selected);
+        assert_eq!(state.preview_scroll(), 4);
+        assert_eq!(
+            handle_key(&mut state, key(KeyCode::Enter)),
+            Action::Resume(selected)
+        );
+    }
+
+    #[test]
+    fn changing_a_filter_leaves_the_summary_and_loading_shortcuts_do_not_spawn_more_jobs() {
+        let mut state = sample();
+        state.open_summary(GroupBy::Provider, false);
+        assert_eq!(
+            handle_key(&mut state, key(KeyCode::Char('S'))),
+            Action::None
+        );
+        handle_key(&mut state, key(KeyCode::Char('/')));
+        for character in "provider codex".chars() {
+            handle_key(&mut state, key(KeyCode::Char(character)));
+        }
+        handle_key(&mut state, key(KeyCode::Enter));
+        assert!(state.summary().is_none());
+        assert_eq!(state.visible_count(), 1);
+        state.open_summary(GroupBy::Day, false);
+        assert_eq!(
+            handle_key(&mut state, key(KeyCode::Char('q'))),
+            Action::None
+        );
+        assert_eq!(
+            handle_key(&mut state, key(KeyCode::Char('q'))),
+            Action::Quit
+        );
     }
 
     #[test]

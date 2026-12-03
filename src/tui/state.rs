@@ -8,9 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::summary::{Context, SummaryState};
 use crate::models::{ProviderKind, Session};
 use crate::providers::{SessionGroup, prefer_session, session_group};
 use crate::search::{Filter, SearchIndex};
+use crate::summary::{GroupBy, Report};
 
 /// Number of sessions shown per page in the list view.
 pub const PAGE_SIZE: usize = 25;
@@ -45,6 +47,12 @@ pub struct TuiState {
     status: Option<String>,
     show_help: bool,
     show_details: bool,
+    summary: Option<SummaryState>,
+    summary_request: u64,
+    data_revision: u64,
+    indexing: bool,
+    scan_incomplete: bool,
+    published_revision: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +79,12 @@ impl TuiState {
             status: None,
             show_help: false,
             show_details: false,
+            summary: None,
+            summary_request: 0,
+            data_revision: 0,
+            indexing: false,
+            scan_incomplete: false,
+            published_revision: None,
         };
         state.recompute_visible();
         state
@@ -79,6 +93,8 @@ impl TuiState {
     /// Replaces the session list (e.g. after a refresh), preserving the current
     /// filter and keeping the selection on the same session id when possible.
     pub fn set_sessions(&mut self, sessions: Vec<Session>) {
+        self.data_revision = self.data_revision.wrapping_add(1);
+        self.published_revision = None;
         let previous_id = self.selected_session().map(|s| s.id.clone());
         let previous_scroll = self.preview_scroll;
         self.search_index.replace(&self.sessions, &sessions);
@@ -94,12 +110,16 @@ impl TuiState {
 
     /// Starts a refresh while retaining the existing sessions until reconciled.
     pub(super) fn begin_scan(&mut self) {
+        self.indexing = true;
+        self.scan_incomplete = false;
+        self.published_revision = None;
         self.confirmed_ids.clear();
         self.confirmed_groups.clear();
     }
 
     /// Removes provisional results that the completed scan did not confirm.
     pub(super) fn finish_scan(&mut self) {
+        self.indexing = false;
         let previous_id = self.selected_session().map(|s| s.id.clone());
         let previous_scroll = self.preview_scroll;
         let before = self.sessions.len();
@@ -182,6 +202,8 @@ impl TuiState {
     }
 
     fn finish_merge(&mut self, previous_id: Option<String>, previous_scroll: u16) {
+        self.data_revision = self.data_revision.wrapping_add(1);
+        self.published_revision = None;
         self.search_index.retain(&self.sessions);
         self.recompute_visible();
         if let Some(id) = previous_id
@@ -206,6 +228,95 @@ impl TuiState {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub fn summary(&self) -> Option<&SummaryState> {
+        self.summary.as_ref()
+    }
+
+    pub fn summary_changed(&self) -> bool {
+        self.summary
+            .as_ref()
+            .is_some_and(|summary| summary.context.data_revision != self.data_revision)
+    }
+
+    pub fn close_summary(&mut self) {
+        self.summary = None;
+    }
+
+    pub(super) fn open_summary(&mut self, group: GroupBy, fallback: bool) -> u64 {
+        self.summary_request = self.summary_request.wrapping_add(1);
+        let partial = if self.indexing {
+            Some("Indexing was in progress; this snapshot may be incomplete.")
+        } else if self.scan_incomplete {
+            Some("The last scan was incomplete; this snapshot may be incomplete.")
+        } else {
+            None
+        };
+        self.summary = Some(SummaryState::new(
+            self.summary_request,
+            group,
+            Context {
+                matched: self.visible_count(),
+                filter: self.filter.clone(),
+                captured_at: chrono::Utc::now(),
+                data_revision: self.data_revision,
+                partial,
+                fallback,
+            },
+        ));
+        self.summary_request
+    }
+
+    pub(super) fn complete_summary(
+        &mut self,
+        request: u64,
+        result: Result<Box<Report>, String>,
+    ) -> bool {
+        if let Some(summary) = &mut self.summary
+            && summary.request == request
+        {
+            summary.complete(result);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn scan_completed(&mut self, revision: Option<i64>, incomplete: bool) {
+        self.indexing = false;
+        self.scan_incomplete = incomplete;
+        self.published_revision = revision;
+    }
+
+    pub(super) fn indexed_revision(&self) -> Option<i64> {
+        self.published_revision
+    }
+
+    pub(super) fn summary_page_size(&mut self, rows: usize) {
+        if let Some(summary) = &mut self.summary {
+            summary.set_page_size(rows);
+        }
+    }
+
+    pub(super) fn scroll_summary(&mut self, rows: usize, down: bool) {
+        if let Some(summary) = &mut self.summary {
+            if down {
+                summary.scroll_down(rows);
+            } else {
+                summary.scroll_up(rows);
+            }
+        }
+    }
+
+    pub(super) fn summary_first(&mut self) {
+        if let Some(summary) = &mut self.summary {
+            summary.first();
+        }
+    }
+    pub(super) fn summary_last(&mut self) {
+        if let Some(summary) = &mut self.summary {
+            summary.last();
+        }
     }
 
     pub fn input(&self) -> &str {
@@ -443,6 +554,27 @@ impl TuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_snapshots_track_partial_scans_and_reject_old_completions() {
+        let mut state = sample();
+        state.begin_scan();
+        let first = state.open_summary(GroupBy::Day, false);
+        assert!(state.summary().unwrap().context.partial.is_some());
+        state.scan_completed(Some(3), false);
+        let second = state.open_summary(GroupBy::Provider, false);
+        assert!(state.summary().unwrap().context.partial.is_none());
+        assert!(!state.complete_summary(first, Err("old failure".to_string())));
+        assert!(state.summary().unwrap().loading());
+        assert!(state.complete_summary(second, Err("current failure".to_string())));
+        assert_eq!(state.summary().unwrap().error(), Some("current failure"));
+        state.close_summary();
+        assert!(!state.complete_summary(second, Err("late failure".to_string())));
+        assert!(state.summary().is_none());
+        state.scan_completed(None, true);
+        state.open_summary(GroupBy::Day, false);
+        assert!(state.summary().unwrap().context.partial.is_some());
+    }
     use std::path::PathBuf;
 
     fn session(name: &str, provider: ProviderKind, content: &[&str]) -> Session {
