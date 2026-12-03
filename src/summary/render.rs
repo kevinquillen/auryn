@@ -93,7 +93,7 @@ fn stamp(date: Option<DateTime<Utc>>, absent: &str) -> String {
         .unwrap_or_else(|| absent.to_string())
 }
 
-fn clean(value: &str, markdown: bool) -> String {
+pub(crate) fn clean(value: &str, markdown: bool) -> String {
     let mut output = String::new();
     for character in value.chars() {
         if character.is_control() {

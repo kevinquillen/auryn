@@ -250,24 +250,32 @@ pub struct Refresh<'a> {
 
 impl Refresh<'_> {
     pub fn push(&mut self, session: &Session) -> anyhow::Result<()> {
-        let result = self.push_inner(session);
+        self.push_metadata(SessionMetadata::from(session))
+    }
+
+    /// Stages owned metadata without manufacturing a session or retaining preview text.
+    pub fn push_metadata(&mut self, metadata: SessionMetadata) -> anyhow::Result<()> {
+        let result = self.push_inner(metadata);
         if result.is_err() {
             self.failed = true;
         }
         result
     }
 
-    fn push_inner(&mut self, session: &Session) -> anyhow::Result<()> {
+    fn push_inner(&mut self, metadata: SessionMetadata) -> anyhow::Result<()> {
         ensure!(!self.failed, "metadata refresh already failed");
-        let metadata = SessionMetadata::from(session);
         let project_key = metadata
             .project_path
             .as_ref()
             .map(|path| path_text(&path.components().collect::<PathBuf>()))
             .transpose()?;
-        let lineage = crate::providers::session_group(session)
-            .map(|group| serde_json::to_string(&group))
-            .transpose()?;
+        let lineage = crate::providers::session_group_fields(
+            metadata.provider,
+            metadata.project_path.as_deref(),
+            metadata.date_began,
+        )
+        .map(|group| serde_json::to_string(&group))
+        .transpose()?;
         self.bytes += metadata.id.len()
             + metadata.provider_session_id.len()
             + metadata.session_name.len()

@@ -8,6 +8,7 @@ pub mod source;
 
 use std::cmp::Ordering;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use anyhow::Context;
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
@@ -119,6 +120,26 @@ impl Report {
     pub fn build(store: &MetadataStore, filter: &Filter, group: GroupBy) -> anyhow::Result<Self> {
         build_in_zone(store, filter, group, Local, "system-local")
     }
+
+    /// Uses caller-selected IDs for text matches while retaining structured filter semantics.
+    pub(crate) fn build_selected(
+        store: &MetadataStore,
+        filter: &Filter,
+        group: GroupBy,
+        selection: Selection<'_>,
+    ) -> anyhow::Result<Self> {
+        build_with_selection(store, filter, group, Local, "system-local", Some(selection))
+    }
+}
+
+pub(crate) struct Selection<'a> {
+    pub ids: &'a [String],
+    pub revision: i64,
+    pub cancelled: &'a AtomicBool,
+}
+
+pub(crate) fn plain_label(value: &str) -> String {
+    render::clean(value, false)
 }
 
 fn build_in_zone<Tz: TimeZone + Clone + Send + 'static>(
@@ -127,6 +148,17 @@ fn build_in_zone<Tz: TimeZone + Clone + Send + 'static>(
     group: GroupBy,
     zone: Tz,
     zone_label: &str,
+) -> anyhow::Result<Report> {
+    build_with_selection(store, filter, group, zone, zone_label, None)
+}
+
+fn build_with_selection<Tz: TimeZone + Clone + Send + 'static>(
+    store: &MetadataStore,
+    filter: &Filter,
+    group: GroupBy,
+    zone: Tz,
+    zone_label: &str,
+    selection: Option<Selection<'_>>,
 ) -> anyhow::Result<Report> {
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
@@ -152,7 +184,14 @@ fn build_in_zone<Tz: TimeZone + Clone + Send + 'static>(
     }
     store.read_snapshot(|store, snapshot| {
         let snapshot = snapshot.context("no completed metadata snapshot is available")?;
-        let (clause, values) = store.where_clause(filter)?;
+        let mut structured = filter.clone();
+        if let Some(selection) = &selection {
+            anyhow::ensure!(snapshot.revision == selection.revision, "the completed index changed since these results were loaded");
+            prepare_selection(store, selection)?;
+            structured.text = None;
+        }
+        let (mut clause, values) = store.where_clause(&structured)?;
+        if selection.is_some() { clause.push_str(" AND id IN (SELECT id FROM temp.summary_selected)"); }
         if group == GroupBy::Repo { prepare_repos(store, &clause, &values)?; }
         let (seconds, nanos) = date_columns(filter.date_field);
         let counts = format!("COUNT(*), COALESCE(SUM(message_count), 0), COUNT(DISTINCT project_key), COUNT(DISTINCT provider), COUNT(DISTINCT auryn_day({seconds}, {nanos}))");
@@ -193,6 +232,26 @@ fn build_in_zone<Tz: TimeZone + Clone + Send + 'static>(
             totals: Totals { counts: totals, first_activity, last_activity, session_span_seconds }, buckets, warnings: Vec::new(),
         })
     })
+}
+
+fn prepare_selection(store: &MetadataStore, selection: &Selection<'_>) -> anyhow::Result<()> {
+    store.connection().execute_batch(
+        "DROP TABLE IF EXISTS temp.summary_selected;
+         CREATE TEMP TABLE summary_selected (id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;",
+    )?;
+    let mut insert = store
+        .connection()
+        .prepare("INSERT OR IGNORE INTO temp.summary_selected VALUES (?1)")?;
+    for batch in selection.ids.chunks(128) {
+        anyhow::ensure!(
+            !selection.cancelled.load(AtomicOrdering::Relaxed),
+            "summary cancelled"
+        );
+        for id in batch {
+            insert.execute([id])?;
+        }
+    }
+    Ok(())
 }
 
 fn date_columns(field: DateField) -> (&'static str, &'static str) {
@@ -312,6 +371,48 @@ mod tests {
         }
         refresh.publish().unwrap();
         store
+    }
+
+    #[test]
+    fn selected_ids_are_a_set_and_still_obey_structured_filters() {
+        let rows: Vec<_> = (0..8).map(session).collect();
+        let store = store(&rows);
+        let revision = store.snapshot().unwrap().unwrap().revision;
+        let cancelled = AtomicBool::new(false);
+        let filter = Filter {
+            text: Some("content selected by the UI".to_string()),
+            provider: Some(ProviderKind::Claude),
+            ..Filter::none()
+        };
+        for (ids, expected) in [
+            (
+                vec![
+                    rows[0].id.clone(),
+                    rows[0].id.clone(),
+                    rows[1].id.clone(),
+                    rows[2].id.clone(),
+                ],
+                2,
+            ),
+            (Vec::new(), 0),
+        ] {
+            let report = Report::build_selected(
+                &store,
+                &filter,
+                GroupBy::None,
+                Selection {
+                    ids: &ids,
+                    revision,
+                    cancelled: &cancelled,
+                },
+            )
+            .unwrap();
+            assert_eq!(report.totals.counts.session_count, expected);
+            assert_eq!(
+                report.totals.counts.message_count,
+                if expected == 0 { 0 } else { 4 }
+            );
+        }
     }
 
     #[test]
