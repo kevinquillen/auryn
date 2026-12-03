@@ -6,7 +6,10 @@
 //! selection movement, preview updates, search mode, and independent preview
 //! scrolling -- is unit-testable without a real terminal.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::models::{ProviderKind, Session};
+use crate::providers::{SessionGroup, prefer_session, session_group};
 use crate::search::{Filter, SearchIndex};
 
 /// Number of sessions shown per page in the list view.
@@ -27,6 +30,8 @@ pub struct TuiState {
     /// Every scanned session, unfiltered, in recency order.
     sessions: Vec<Session>,
     search_index: SearchIndex,
+    confirmed_ids: HashSet<String>,
+    confirmed_groups: HashSet<SessionGroup>,
     /// Indices into `sessions` that pass the active filter, in display order.
     visible: Vec<usize>,
     /// Selected position within `visible` (not into `sessions`).
@@ -42,11 +47,20 @@ pub struct TuiState {
     show_details: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Merge {
+    Replace,
+    Cached,
+    Scanned,
+}
+
 impl TuiState {
     /// Builds initial state from a scanned session list.
     pub fn new(sessions: Vec<Session>) -> Self {
         let mut state = TuiState {
             search_index: SearchIndex::new(&sessions),
+            confirmed_ids: HashSet::new(),
+            confirmed_groups: HashSet::new(),
             sessions,
             visible: Vec::new(),
             selected: 0,
@@ -78,28 +92,96 @@ impl TuiState {
         }
     }
 
-    /// Merges indexing batches without interrupting selection or preview scrolling.
-    pub fn merge_sessions(&mut self, sessions: Vec<Session>) {
+    /// Starts a refresh while retaining the existing sessions until reconciled.
+    pub(super) fn begin_scan(&mut self) {
+        self.confirmed_ids.clear();
+        self.confirmed_groups.clear();
+    }
+
+    /// Removes provisional results that the completed scan did not confirm.
+    pub(super) fn finish_scan(&mut self) {
         let previous_id = self.selected_session().map(|s| s.id.clone());
         let previous_scroll = self.preview_scroll;
-        let mut positions: std::collections::HashMap<String, usize> = self
+        let before = self.sessions.len();
+        self.sessions.retain(|s| self.confirmed_ids.contains(&s.id));
+        if before != self.sessions.len() {
+            self.finish_merge(previous_id, previous_scroll);
+        }
+        self.confirmed_ids.clear();
+        self.confirmed_groups.clear();
+    }
+
+    /// Merges indexing batches without interrupting selection or preview scrolling.
+    pub fn merge_sessions(&mut self, sessions: Vec<Session>) {
+        self.merge(sessions, Merge::Replace);
+    }
+
+    pub(super) fn merge_cached_sessions(&mut self, sessions: Vec<Session>) {
+        self.merge(sessions, Merge::Cached);
+    }
+
+    pub(super) fn merge_scanned_sessions(&mut self, sessions: Vec<Session>) {
+        self.merge(sessions, Merge::Scanned);
+    }
+
+    fn merge(&mut self, sessions: Vec<Session>, mode: Merge) {
+        let previous_id = self.selected_session().map(|s| s.id.clone());
+        let previous_scroll = self.preview_scroll;
+        let mut changed = false;
+        if matches!(mode, Merge::Scanned) {
+            let mut refreshed_groups = HashMap::new();
+            for session in &sessions {
+                if let Some(group) = session_group(session)
+                    && self.confirmed_groups.insert(group.clone())
+                {
+                    refreshed_groups.insert(group, session.id.as_str());
+                }
+            }
+            if !refreshed_groups.is_empty() {
+                let before = self.sessions.len();
+                self.sessions.retain(|session| {
+                    session_group(session)
+                        .and_then(|group| refreshed_groups.get(&group))
+                        .is_none_or(|id| session.id == *id)
+                });
+                changed = before != self.sessions.len();
+            }
+        }
+        let mut positions: HashMap<String, usize> = self
             .sessions
             .iter()
             .enumerate()
             .map(|(index, session)| (session.id.clone(), index))
             .collect();
         for session in sessions {
+            let replace = match mode {
+                Merge::Replace => true,
+                Merge::Cached => false,
+                Merge::Scanned => self.confirmed_ids.insert(session.id.clone()),
+            };
             if let Some(&index) = positions.get(&session.id) {
-                self.search_index
-                    .update(Some(&self.sessions[index]), &session);
-                self.sessions[index] = session;
+                if self.sessions[index] != session
+                    && (replace || prefer_session(&session, &self.sessions[index]))
+                {
+                    self.search_index
+                        .update(Some(&self.sessions[index]), &session);
+                    self.sessions[index] = session;
+                    changed = true;
+                }
             } else {
                 self.search_index.update(None, &session);
                 positions.insert(session.id.clone(), self.sessions.len());
                 self.sessions.push(session);
+                changed = true;
             }
         }
-        crate::app::App::normalize_sessions(&mut self.sessions);
+        if changed {
+            crate::app::App::normalize_sessions(&mut self.sessions);
+            self.finish_merge(previous_id, previous_scroll);
+        }
+    }
+
+    fn finish_merge(&mut self, previous_id: Option<String>, previous_scroll: u16) {
         self.search_index.retain(&self.sessions);
         self.recompute_visible();
         if let Some(id) = previous_id
@@ -392,6 +474,75 @@ mod tests {
             session("Service Setup", ProviderKind::Codex, &["config defaults"]),
             session("Article Outline", ProviderKind::Gemini, &["five sections"]),
         ])
+    }
+
+    #[test]
+    fn refresh_removes_stale_results_and_accepts_changes_with_older_dates() {
+        let mut state = sample();
+        state.begin_scan();
+        let mut updated = state.sessions[1].clone();
+        updated.date_last_used = chrono::DateTime::from_timestamp(100, 0);
+        state.merge_cached_sessions(vec![updated.clone()]);
+        updated.date_last_used = chrono::DateTime::from_timestamp(50, 0);
+        updated.preview_messages[0].content = "replacement preview".to_string();
+        state.set_text_filter("replacement");
+        state.merge_scanned_sessions(vec![updated.clone()]);
+        state.scroll_preview_down(4);
+        state.finish_scan();
+        assert_eq!(state.sessions, vec![updated]);
+        assert_eq!(state.visible_count(), 1);
+        assert_eq!(state.preview_scroll(), 4);
+    }
+
+    #[test]
+    fn an_older_gemini_fork_survives_when_the_cached_winner_is_gone() {
+        let mut older = session("older", ProviderKind::Gemini, &["older valid content"]);
+        older.date_began = chrono::DateTime::from_timestamp(100, 0);
+        older.date_last_used = chrono::DateTime::from_timestamp(200, 0);
+        let mut newer = older.clone();
+        newer.id = "gemini:newer".to_string();
+        newer.date_last_used = chrono::DateTime::from_timestamp(300, 0);
+        let mut state = TuiState::new(vec![newer]);
+        state.begin_scan();
+        state.merge_scanned_sessions(vec![older.clone()]);
+        state.finish_scan();
+        assert_eq!(state.sessions, vec![older]);
+    }
+
+    #[test]
+    fn incremental_results_match_collecting_with_forks_and_duplicate_ids() {
+        let mut original = session("original", ProviderKind::Gemini, &["original"]);
+        original.date_began = chrono::DateTime::from_timestamp(100, 0);
+        original.date_last_used = chrono::DateTime::from_timestamp(200, 0);
+        let mut fork = original.clone();
+        fork.id = "gemini:fork".to_string();
+        fork.date_last_used = chrono::DateTime::from_timestamp(300, 0);
+        let mut duplicate = session("duplicate", ProviderKind::Claude, &["old"]);
+        duplicate.date_last_used = chrono::DateTime::from_timestamp(200, 0);
+        let mut updated = duplicate.clone();
+        updated.preview_messages[0].content = "new".to_string();
+        updated.date_last_used = chrono::DateTime::from_timestamp(400, 0);
+        for sessions in [
+            vec![
+                original.clone(),
+                fork.clone(),
+                duplicate.clone(),
+                updated.clone(),
+            ],
+            vec![updated, duplicate, fork, original],
+        ] {
+            let mut expected = sessions.clone();
+            crate::app::App::normalize_sessions(&mut expected);
+            for size in 1..=sessions.len() {
+                let mut state = sample();
+                state.begin_scan();
+                for batch in sessions.chunks(size) {
+                    state.merge_scanned_sessions(batch.to_vec());
+                }
+                state.finish_scan();
+                assert_eq!(state.sessions, expected);
+            }
+        }
     }
 
     #[test]

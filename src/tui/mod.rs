@@ -45,6 +45,7 @@ fn run_loop(
     state: &mut TuiState,
 ) -> Result<Option<Command>> {
     terminal.draw(|frame| view::render(frame, state))?;
+    state.begin_scan();
     let mut indexer = Some(Indexer::start(
         app.config().clone(),
         crate::paths::cache_file().ok(),
@@ -84,6 +85,7 @@ fn run_loop(
                 }
                 Action::Refresh => {
                     if indexer.is_none() {
+                        state.begin_scan();
                         indexer = Some(Indexer::start(
                             app.config().clone(),
                             crate::paths::cache_file().ok(),
@@ -107,9 +109,10 @@ struct IndexUpdate {
 
 /// Coalesces queued results while bounding each turn so keyboard input stays responsive.
 fn apply_index_updates(receiver: &Receiver<IndexEvent>, state: &mut TuiState) -> IndexUpdate {
-    let mut snapshot = None;
+    let mut cached = Vec::new();
     let mut sessions = Vec::new();
     let mut status = None;
+    let mut completed = false;
     let mut update = IndexUpdate {
         changed: false,
         finished: false,
@@ -117,15 +120,10 @@ fn apply_index_updates(receiver: &Receiver<IndexEvent>, state: &mut TuiState) ->
     };
     for _ in 0..4 {
         match receiver.try_recv() {
-            Ok(IndexEvent::Snapshot(cached)) => {
-                if !cached.is_empty() {
-                    snapshot = Some(cached);
-                }
-            }
+            Ok(IndexEvent::Cached(mut batch)) => cached.append(&mut batch),
             Ok(IndexEvent::Batch(mut batch)) => sessions.append(&mut batch),
             Ok(IndexEvent::Complete(outcome, warning)) => {
-                snapshot = Some(outcome.sessions);
-                sessions.clear();
+                completed = true;
                 let message = if outcome.errors.is_empty() {
                     "Session index up to date".to_string()
                 } else {
@@ -154,13 +152,16 @@ fn apply_index_updates(receiver: &Receiver<IndexEvent>, state: &mut TuiState) ->
             }
         }
     }
-    if let Some(snapshot) = snapshot {
-        state.set_sessions(snapshot);
+    if !cached.is_empty() {
+        state.merge_cached_sessions(cached);
         update.changed = true;
     }
     if !sessions.is_empty() {
-        state.merge_sessions(sessions);
+        state.merge_scanned_sessions(sessions);
         update.changed = true;
+    }
+    if completed {
+        state.finish_scan();
     }
     if let Some(status) = status {
         state.set_status(status);
@@ -172,7 +173,7 @@ fn apply_index_updates(receiver: &Receiver<IndexEvent>, state: &mut TuiState) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::ScanOutcome;
+    use crate::app::ScanSummary;
     use crate::config::AppConfig;
     use crate::providers::{Provider, fake::FakeProvider};
     use std::sync::mpsc::channel;
@@ -203,15 +204,14 @@ mod tests {
     }
 
     #[test]
-    fn completion_supersedes_queued_results_including_when_no_sessions_remain() {
+    fn completion_removes_cached_results_not_confirmed_by_the_scan() {
         let sessions = FakeProvider::new(None).scan(&AppConfig::default()).unwrap();
         let (sender, receiver) = channel();
-        sender.send(IndexEvent::Snapshot(sessions.clone())).unwrap();
-        sender.send(IndexEvent::Batch(sessions)).unwrap();
+        sender.send(IndexEvent::Cached(sessions.clone())).unwrap();
         sender
             .send(IndexEvent::Complete(
-                ScanOutcome {
-                    sessions: Vec::new(),
+                ScanSummary {
+                    session_count: 0,
                     errors: Vec::new(),
                 },
                 None,

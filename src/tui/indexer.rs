@@ -3,19 +3,19 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::app::{App, ScanOutcome};
+use crate::app::{App, ScanSummary};
 use crate::cache::SessionCache;
 use crate::config::AppConfig;
 use crate::models::Session;
 
 pub(super) enum IndexEvent {
-    Snapshot(Vec<Session>),
+    Cached(Vec<Session>),
     Batch(Vec<Session>),
-    Complete(ScanOutcome, Option<String>),
+    Complete(ScanSummary, Option<String>),
 }
 
 pub(super) struct Indexer {
@@ -48,34 +48,14 @@ impl Indexer {
                     SessionCache::disabled()
                 };
                 cache.set_cancellation(Arc::clone(&worker_cancelled));
-                match cache.load() {
-                    Ok(mut sessions) => {
-                        App::normalize_sessions(&mut sessions);
-                        if sender.send(IndexEvent::Snapshot(sessions)).is_err() {
-                            return;
-                        }
-                    }
-                    Err(error) => warning = Some(format!("Cache unavailable: {error}")),
+                let mut batches = Batches::new(sender.clone(), Arc::clone(&worker_cancelled));
+                if let Err(error) = cache.visit_cached(&mut |session| batches.push(session, true)) {
+                    warning = Some(format!("Cache unavailable: {error}"));
                 }
-                let progress_sender = sender.clone();
-                let progress_cancelled = Arc::clone(&worker_cancelled);
-                let mut batch = Vec::new();
-                let mut last_sent: Option<Instant> = None;
-                cache.set_progress(move |session| {
-                    batch.push(session.clone());
-                    if batch.len() >= 64
-                        || last_sent.is_none_or(|time| time.elapsed() >= Duration::from_millis(100))
-                    {
-                        if progress_sender
-                            .send(IndexEvent::Batch(std::mem::take(&mut batch)))
-                            .is_err()
-                        {
-                            progress_cancelled.store(true, Ordering::Relaxed);
-                        }
-                        last_sent = Some(Instant::now());
-                    }
-                });
-                let outcome = app.scan_cached(&mut cache);
+                batches.flush(true);
+                let outcome =
+                    app.visit_sessions(&mut cache, &mut |session| batches.push(session, false));
+                batches.flush(false);
                 if worker_cancelled.load(Ordering::Relaxed) {
                     return;
                 }
@@ -92,6 +72,79 @@ impl Indexer {
     }
 }
 
+const MAX_BATCH_SESSIONS: usize = 512;
+const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+struct Batches {
+    sender: SyncSender<IndexEvent>,
+    cancelled: Arc<AtomicBool>,
+    sessions: Vec<Session>,
+    bytes: usize,
+    last_sent: Option<Instant>,
+}
+
+impl Batches {
+    fn new(sender: SyncSender<IndexEvent>, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            sender,
+            cancelled,
+            sessions: Vec::new(),
+            bytes: 0,
+            last_sent: None,
+        }
+    }
+
+    fn push(&mut self, session: Session, cached: bool) {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        let bytes = std::mem::size_of::<Session>()
+            + session.id.len()
+            + session.provider_session_id.len()
+            + session.session_name.len()
+            + session.source_path.as_os_str().len()
+            + session
+                .project_path
+                .as_ref()
+                .map_or(0, |p| p.as_os_str().len())
+            + session
+                .preview_messages
+                .iter()
+                .map(|m| std::mem::size_of_val(m) + m.content.len())
+                .sum::<usize>();
+        if self.bytes.saturating_add(bytes) > MAX_BATCH_BYTES {
+            self.flush(cached);
+        }
+        self.bytes += bytes;
+        self.sessions.push(session);
+        if self.sessions.len() >= MAX_BATCH_SESSIONS
+            || self.bytes >= MAX_BATCH_BYTES
+            || self
+                .last_sent
+                .is_none_or(|time| time.elapsed() >= Duration::from_millis(100))
+        {
+            self.flush(cached);
+        }
+    }
+
+    fn flush(&mut self, cached: bool) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let sessions = std::mem::take(&mut self.sessions);
+        self.bytes = 0;
+        let event = if cached {
+            IndexEvent::Cached(sessions)
+        } else {
+            IndexEvent::Batch(sessions)
+        };
+        if self.sender.send(event).is_err() {
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
+        self.last_sent = Some(Instant::now());
+    }
+}
+
 impl Drop for Indexer {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
@@ -101,6 +154,7 @@ impl Drop for Indexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::ScanOutcome;
     use std::fs;
 
     fn config(root: PathBuf) -> AppConfig {
@@ -116,17 +170,65 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude")
     }
 
+    #[test]
+    fn batches_bound_both_session_counts_and_preview_bytes() {
+        let (sender, receiver) = sync_channel(4);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut batches = Batches::new(sender, Arc::clone(&cancelled));
+        let mut session = crate::providers::Provider::scan(
+            &crate::providers::fake::FakeProvider::new(None),
+            &AppConfig::default(),
+        )
+        .unwrap()
+        .remove(0);
+        batches.last_sent = Some(Instant::now());
+        for _ in 0..MAX_BATCH_SESSIONS {
+            batches.push(session.clone(), false);
+        }
+        let IndexEvent::Batch(batch) = receiver.try_recv().unwrap() else {
+            panic!("expected parsed batch")
+        };
+        assert_eq!(batch.len(), MAX_BATCH_SESSIONS);
+        session.preview_messages[0].content = "x".repeat(5 * 1024 * 1024);
+        batches.push(session.clone(), true);
+        batches.push(session, true);
+        let IndexEvent::Cached(batch) = receiver.try_recv().unwrap() else {
+            panic!("expected cached batch")
+        };
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batches.sessions.len(), 1);
+        assert!(batches.bytes < MAX_BATCH_BYTES);
+        drop(receiver);
+        batches.flush(true);
+        assert!(cancelled.load(Ordering::Relaxed));
+    }
+
     fn complete(worker: &Indexer) -> (ScanOutcome, Option<String>, usize) {
         let mut batches = 0;
+        let mut sessions = Vec::new();
         loop {
             match worker
                 .receiver
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap()
             {
-                IndexEvent::Complete(outcome, warning) => return (outcome, warning, batches),
-                IndexEvent::Batch(_) => batches += 1,
-                IndexEvent::Snapshot(_) => {}
+                IndexEvent::Complete(outcome, warning) => {
+                    assert_eq!(outcome.session_count, sessions.len());
+                    App::normalize_sessions(&mut sessions);
+                    return (
+                        ScanOutcome {
+                            sessions,
+                            errors: outcome.errors,
+                        },
+                        warning,
+                        batches,
+                    );
+                }
+                IndexEvent::Batch(mut batch) => {
+                    batches += 1;
+                    sessions.append(&mut batch);
+                }
+                IndexEvent::Cached(_) => {}
             }
         }
     }
@@ -140,18 +242,18 @@ mod tests {
         let (cold, warning, _) = complete(&worker);
         assert!(warning.is_none(), "{warning:?}");
         let worker = Indexer::start(config, Some(path)).unwrap();
-        let IndexEvent::Snapshot(cached) = worker
+        let IndexEvent::Cached(cached) = worker
             .receiver
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
         else {
-            panic!("cached snapshot should arrive first");
+            panic!("cached results should arrive first");
         };
-        assert_eq!(cached, cold.sessions);
+        assert_eq!(cached, cold.sessions[..cached.len()]);
         let (warm, warning, batches) = complete(&worker);
         assert!(warning.is_none(), "{warning:?}");
         assert_eq!(warm.sessions, cold.sessions);
-        assert_eq!(batches, 0);
+        assert!(batches > 0);
     }
 
     #[test]
