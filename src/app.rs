@@ -5,7 +5,6 @@
 //! scanning every provider into a unified, sorted session list, and locating a
 //! session by id for resume. It contains no provider-specific logic.
 
-use std::cmp::Ordering;
 use std::process::Command;
 
 use crate::cache::SessionCache;
@@ -71,6 +70,27 @@ impl App {
         ScanOutcome { sessions, errors }
     }
 
+    /// Streams provider results without retaining conversation previews in the app.
+    pub fn visit_sessions(
+        &self,
+        cache: &mut SessionCache<'_>,
+        visit: &mut dyn FnMut(Session),
+    ) -> ScanSummary {
+        let mut summary = ScanSummary::default();
+        for provider in &self.providers {
+            if cache.cancelled() {
+                break;
+            }
+            if let Err(error) = provider.visit_sessions(&self.config, cache, &mut |session| {
+                summary.session_count += 1;
+                visit(session);
+            }) {
+                summary.errors.push((provider.display_name(), error));
+            }
+        }
+        summary
+    }
+
     /// Separates cache entries by parser version, settings, and resolved roots.
     pub fn cache_scope(&self) -> Result<String> {
         let roots: Vec<_> = self
@@ -87,7 +107,7 @@ impl App {
             .collect();
         Ok(serde_json::to_string(&(
             env!("CARGO_PKG_VERSION"),
-            2,
+            3,
             &self.config,
             roots,
         ))?)
@@ -166,18 +186,17 @@ pub struct ScanOutcome {
     pub errors: Vec<(&'static str, AurynError)>,
 }
 
+/// Completion metadata for a streaming scan, without a retained session list.
+#[derive(Default)]
+pub struct ScanSummary {
+    pub session_count: usize,
+    pub errors: Vec<(&'static str, AurynError)>,
+}
+
 /// Sorts sessions most-recently-used first, with unknown dates sorted last and
 /// ties broken by session name for stable, deterministic output.
 fn sort_by_recency(sessions: &mut [Session]) {
-    sessions.sort_by(|a, b| {
-        match (b.date_last_used, a.date_last_used) {
-            (Some(bd), Some(ad)) => bd.cmp(&ad),
-            (Some(_), None) => Ordering::Greater,
-            (None, Some(_)) => Ordering::Less,
-            (None, None) => Ordering::Equal,
-        }
-        .then_with(|| a.session_name.cmp(&b.session_name))
-    });
+    sessions.sort_by(Session::compare_recency);
 }
 
 /// Removes sessions whose Auryn id was already seen, keeping the first (the

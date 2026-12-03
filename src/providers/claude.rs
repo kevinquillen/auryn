@@ -101,14 +101,24 @@ impl Provider for ClaudeProvider {
         config: &AppConfig,
         cache: &mut SessionCache<'_>,
     ) -> Result<Vec<Session>> {
+        let mut sessions = Vec::new();
+        self.visit_sessions(config, cache, &mut |session| sessions.push(session))?;
+        Ok(sessions)
+    }
+
+    fn visit_sessions(
+        &self,
+        config: &AppConfig,
+        cache: &mut SessionCache<'_>,
+        visit: &mut dyn FnMut(Session),
+    ) -> Result<()> {
         let root = match &self.root {
             Some(root) if root.is_dir() => root,
             // A missing root is normal (e.g. Claude Code not installed); it is
             // not an error, just an empty result.
-            _ => return Ok(Vec::new()),
+            _ => return Ok(()),
         };
 
-        let mut sessions = Vec::new();
         let mut projects = read_subdirs(root);
         sort_by_modified(&mut projects);
         for project in projects {
@@ -116,16 +126,16 @@ impl Provider for ClaudeProvider {
             sort_by_modified(&mut files);
             for file in files {
                 if cache.cancelled() {
-                    return Ok(sessions);
+                    return Ok(());
                 }
                 if let Some(session) = cache.parse(ProviderKind::Claude, &file, &[], || {
                     parse_session(&file, config)
                 }) {
-                    sessions.push(session);
+                    visit(session);
                 }
             }
         }
-        Ok(sessions)
+        Ok(())
     }
 
     fn resume_command(&self, session: &Session, _config: &AppConfig) -> Result<Command> {

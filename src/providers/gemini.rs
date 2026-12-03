@@ -114,12 +114,22 @@ impl Provider for GeminiProvider {
         config: &AppConfig,
         cache: &mut SessionCache<'_>,
     ) -> Result<Vec<Session>> {
+        let mut sessions = Vec::new();
+        self.visit_sessions(config, cache, &mut |session| sessions.push(session))?;
+        Ok(collapse_forks(sessions))
+    }
+
+    fn visit_sessions(
+        &self,
+        config: &AppConfig,
+        cache: &mut SessionCache<'_>,
+        visit: &mut dyn FnMut(Session),
+    ) -> Result<()> {
         let root = match &self.root {
             Some(root) if root.is_dir() => root,
-            _ => return Ok(Vec::new()),
+            _ => return Ok(()),
         };
 
-        let mut sessions = Vec::new();
         let mut projects = subdirs(root);
         sort_by_modified(&mut projects);
         for project_dir in projects {
@@ -131,7 +141,7 @@ impl Provider for GeminiProvider {
             sort_by_modified(&mut files);
             for file in files {
                 if cache.cancelled() {
-                    return Ok(collapse_forks(sessions));
+                    return Ok(());
                 }
                 if let Some(session) = cache.parse(
                     ProviderKind::Gemini,
@@ -142,11 +152,11 @@ impl Provider for GeminiProvider {
                         parse_session(&file, project_root.as_deref(), config)
                     },
                 ) {
-                    sessions.push(session);
+                    visit(session);
                 }
             }
         }
-        Ok(collapse_forks(sessions))
+        Ok(())
     }
 
     fn resume_command(&self, session: &Session, _config: &AppConfig) -> Result<Command> {
@@ -219,16 +229,10 @@ pub(crate) fn collapse_forks(sessions: Vec<Session>) -> Vec<Session> {
     let mut newest: HashMap<(String, i64), Session> = HashMap::new();
     let mut ungrouped: Vec<Session> = Vec::new();
     for session in sessions {
-        let Some(began) = session.date_began else {
+        let Some(key) = lineage_key(&session) else {
             ungrouped.push(session);
             continue;
         };
-        let project = session
-            .project_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let key = (project, began.timestamp());
         match newest.get(&key) {
             Some(existing) if existing.date_last_used >= session.date_last_used => {}
             _ => {
@@ -237,6 +241,17 @@ pub(crate) fn collapse_forks(sessions: Vec<Session>) -> Vec<Session> {
         }
     }
     newest.into_values().chain(ungrouped).collect()
+}
+
+/// Shares fork identity between collected scans and streaming reconciliation.
+pub(crate) fn lineage_key(session: &Session) -> Option<(String, i64)> {
+    let began = session.date_began?;
+    let project = session
+        .project_path
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some((project, began.timestamp()))
 }
 
 /// Returns the immediate subdirectories of `dir`, tolerating IO errors.
