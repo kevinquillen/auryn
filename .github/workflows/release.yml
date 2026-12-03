@@ -37,36 +37,19 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/build-release
         with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      # Cross-link aarch64 with the Rust toolchain's bundled rust-lld, so no
-      # external cross toolchain needs installing. The musl runtime is static
-      # and self-contained, so the result is a portable static binary.
-      - name: Configure rust-lld for aarch64-musl
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: |
-          host="$(rustc -vV | awk '/^host:/{print $2}')"
-          lld="$(rustc --print sysroot)/lib/rustlib/${host}/bin/rust-lld"
-          echo "RUSTFLAGS=-C linker=${lld} -C linker-flavor=ld.lld" >> "$GITHUB_ENV"
-
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+          target: ${{ matrix.target }}
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
