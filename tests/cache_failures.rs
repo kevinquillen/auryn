@@ -6,7 +6,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use auryn::cache::SessionCache;
+use auryn::metadata::MetadataStore;
 use auryn::models::{MessagePreview, ProviderKind, Role, Session};
+use auryn::search::Filter;
 use rusqlite::Connection;
 
 fn session(path: &Path, title: &str) -> Session {
@@ -73,6 +75,18 @@ fn run_child() -> bool {
     let database = PathBuf::from(std::env::var_os("AURYN_CACHE_TEST_DATABASE").unwrap());
     let source = PathBuf::from(std::env::var_os("AURYN_CACHE_TEST_SOURCE").unwrap());
     let marker = PathBuf::from(std::env::var_os("AURYN_CACHE_TEST_MARKER").unwrap());
+    if mode == "metadata" {
+        let mut store = MetadataStore::open(&database, "test".to_string()).unwrap();
+        let mut refresh = store.begin_refresh().unwrap();
+        for index in 0..300 {
+            let mut staged = session(&source, "uncommitted metadata");
+            staged.id = format!("codex:staged-{index}");
+            refresh.push(&staged).unwrap();
+        }
+        fs::write(marker, "ready").unwrap();
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        return true;
+    }
     let connection = Connection::open(&database).unwrap();
     connection
         .execute_batch("PRAGMA cache_size = 1; BEGIN IMMEDIATE;")
@@ -198,4 +212,40 @@ fn terminated_writer_recovers_the_last_committed_snapshot() {
     cache.finish();
     assert!(cache.warning().is_none(), "{:?}", cache.warning());
     assert_eq!(cache.load().unwrap(), vec![updated]);
+}
+
+#[test]
+fn terminated_metadata_refresh_keeps_the_last_published_snapshot() {
+    if run_child() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("cache/sessions.sqlite3");
+    let source = dir.path().join("conversation.jsonl");
+    let marker = dir.path().join("ready");
+    fs::write(&source, "original conversation").unwrap();
+    let mut store = MetadataStore::open(&database, "test".to_string()).unwrap();
+    let mut refresh = store.begin_refresh().unwrap();
+    refresh.push(&session(&source, "original")).unwrap();
+    refresh.publish().unwrap();
+    let before = store.snapshot().unwrap();
+    drop(store);
+    let mut writer = CacheProcess::start(
+        "terminated_metadata_refresh_keeps_the_last_published_snapshot",
+        "metadata",
+        &database,
+        &source,
+        &marker,
+    );
+    writer.wait_ready(&marker);
+    writer.0.kill().unwrap();
+    assert!(!writer.0.wait().unwrap().success());
+    let store = MetadataStore::open(&database, "test".to_string()).unwrap();
+    assert_eq!(store.snapshot().unwrap(), before);
+    assert_eq!(store.count(&Filter::none()).unwrap(), 1);
+    assert_eq!(
+        store.page(&Filter::none(), 10, 0).unwrap()[0].session_name,
+        "original"
+    );
+    assert_eq!(fs::read_to_string(source).unwrap(), "original conversation");
 }

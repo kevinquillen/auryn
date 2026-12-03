@@ -127,6 +127,57 @@ pub struct Session {
     pub source_path: PathBuf,
 }
 
+/// Session fields needed for filtering, reporting, and listing without previews.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetadata {
+    pub id: String,
+    pub provider: ProviderKind,
+    pub provider_session_id: String,
+    pub session_name: String,
+    pub project_path: Option<PathBuf>,
+    pub date_began: Option<DateTime<Utc>>,
+    pub date_last_used: Option<DateTime<Utc>>,
+    pub message_count: usize,
+    pub source_path: PathBuf,
+}
+
+impl From<&Session> for SessionMetadata {
+    fn from(session: &Session) -> Self {
+        Self {
+            id: session.id.clone(),
+            provider: session.provider,
+            provider_session_id: session.provider_session_id.clone(),
+            session_name: session.session_name.clone(),
+            project_path: session.project_path.clone(),
+            date_began: session.date_began,
+            date_last_used: session.date_last_used,
+            message_count: session.message_count,
+            source_path: session.source_path.clone(),
+        }
+    }
+}
+
+/// Chooses the reporting date, falling back to the other timestamp if absent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DateField {
+    #[default]
+    LastUsed,
+    Began,
+}
+
+impl DateField {
+    pub fn resolve(
+        self,
+        began: Option<DateTime<Utc>>,
+        used: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        match self {
+            Self::LastUsed => used.or(began),
+            Self::Began => began.or(used),
+        }
+    }
+}
+
 impl Session {
     /// Orders sessions by recency, placing unknown dates last and breaking ties by name.
     pub(crate) fn compare_recency(&self, other: &Self) -> std::cmp::Ordering {

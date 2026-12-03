@@ -14,6 +14,7 @@ pub mod errors;
 pub mod export;
 pub mod format;
 pub mod launcher;
+pub mod metadata;
 pub mod models;
 pub mod paths;
 pub mod providers;

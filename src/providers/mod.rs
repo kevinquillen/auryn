@@ -77,7 +77,7 @@ pub trait Provider {
     fn read_messages(&self, session: &Session, config: &AppConfig) -> Result<Vec<MessagePreview>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct SessionGroup(ProviderKind, String, i64);
 
 /// Identifies sessions that native list rules present as a single conversation.

@@ -37,21 +37,7 @@ pub struct SessionCache<'a> {
 impl<'a> SessionCache<'a> {
     /// Opens a private database, rebuilding a corrupt database when necessary.
     pub fn open(path: &Path, scope: String) -> anyhow::Result<Self> {
-        let path = secure_file(path)?;
-        let connection = match open_database(&path) {
-            Ok(connection) => connection,
-            Err(error)
-                if matches!(
-                    error.sqlite_error_code(),
-                    Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-                ) =>
-            {
-                fs::remove_file(&path)?;
-                secure_file(&path)?;
-                open_database(&path)?
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let connection = open_connection(path)?;
         Ok(Self {
             connection: Some(connection),
             scope,
@@ -261,6 +247,24 @@ impl<'a> SessionCache<'a> {
             [&self.scope],
         )?;
         transaction.commit()
+    }
+}
+
+pub(crate) fn open_connection(path: &Path) -> anyhow::Result<Connection> {
+    let path = secure_file(path)?;
+    match open_database(&path) {
+        Ok(connection) => Ok(connection),
+        Err(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ) =>
+        {
+            fs::remove_file(&path)?;
+            secure_file(&path)?;
+            Ok(open_database(&path)?)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
