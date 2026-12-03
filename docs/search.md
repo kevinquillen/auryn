@@ -36,7 +36,16 @@ not expand what is persisted in SQLite. Search still covers bounded previews.
 auryn filter "open tasks"
 auryn search "config"        # alias for filter
 auryn filter "drpl" --json   # fuzzy: matches a "Drupal" title
+auryn list --last 30d --provider claude --json
+auryn filter "migration" --since 2026-08-01 --project /work/client
 ```
+
+`list`, `filter`, and `search` share date, exact provider, and exact project
+selection with `summarize`. They retain their unrestricted date range when no
+date flag is supplied. `--by began` selects by start time instead of last-used.
+See `docs/summarize.md` for local calendar boundaries, inclusive date-only
+`--until`, exclusive timestamp bounds, and duration syntax. Structured flags
+compose with the existing fuzzy and preview text matching rules.
 
 ## In the TUI
 

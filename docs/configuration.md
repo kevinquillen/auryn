@@ -106,10 +106,17 @@ Deleting cache files does not guarantee secure erasure from backups or storage.
 
 A missing, corrupt, or older cache without recency columns is rebuilt. If the
 cache cannot be opened or updated, Auryn continues scanning without persistence
-and shows a status message. Non-interactive commands continue reading provider
-files directly.
+and shows a status message. Listing, searching, resume, and export continue
+reading provider files directly. `summarize` refreshes the index first, or reads
+its completed snapshot when explicitly requested with `--cached`.
 
 ## Environment overrides
+
+`AURYN_CONFIG_DIR` selects the directory containing `config.toml`.
+`AURYN_CACHE_DIR` selects the directory containing `sessions.sqlite3`. Nonempty
+values override platform defaults on every supported OS; empty values are
+ignored. The same cache permissions and link checks still apply. These are
+useful for isolated test runs, separate profiles, and nonstandard installs.
 
 For testing and non-standard installs, the scan root for each provider can be
 overridden by an environment variable. The variable takes effect only when the
