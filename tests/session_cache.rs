@@ -264,6 +264,31 @@ fn cancellation_stops_scanning_between_conversations() {
 
 #[cfg(unix)]
 #[test]
+fn cache_supports_symlinked_ancestor_directories() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let alias = dir.path().join("alias");
+    symlink(&real, &alias).unwrap();
+    let database = alias.join("auryn/sessions.sqlite3");
+    let source = real.join("conversation.jsonl");
+    fs::write(&source, "original").unwrap();
+
+    let mut cache = SessionCache::open(&database, "scope".to_string()).unwrap();
+    cache.parse(ProviderKind::Codex, &source, &[], || Some(sample(&source)));
+    cache.finish();
+    assert!(cache.warning().is_none(), "{:?}", cache.warning());
+    drop(cache);
+
+    for path in [database, real.join("auryn/sessions.sqlite3")] {
+        let cache = SessionCache::open(&path, "scope".to_string()).unwrap();
+        assert_eq!(cache.load().unwrap(), vec![sample(&source)]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn cache_permissions_are_private_and_links_are_rejected() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let dir = tempfile::tempdir().unwrap();

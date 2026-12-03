@@ -33,8 +33,8 @@ pub struct SessionCache<'a> {
 impl<'a> SessionCache<'a> {
     /// Opens a private database, rebuilding a corrupt database when necessary.
     pub fn open(path: &Path, scope: String) -> anyhow::Result<Self> {
-        secure_file(path)?;
-        let connection = match open_database(path) {
+        let path = secure_file(path)?;
+        let connection = match open_database(&path) {
             Ok(connection) => connection,
             Err(error)
                 if matches!(
@@ -42,9 +42,9 @@ impl<'a> SessionCache<'a> {
                     Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
                 ) =>
             {
-                fs::remove_file(path)?;
-                secure_file(path)?;
-                open_database(path)?
+                fs::remove_file(&path)?;
+                secure_file(&path)?;
+                open_database(&path)?
             }
             Err(error) => return Err(error.into()),
         };
@@ -257,12 +257,16 @@ fn open_database(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-fn secure_file(path: &Path) -> std::io::Result<()> {
+/// Validates the cache itself before resolving platform aliases in its ancestors.
+fn secure_file(path: &Path) -> std::io::Result<PathBuf> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "cache needs a parent directory",
         )
+    })?;
+    let filename = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "cache needs a filename")
     })?;
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -308,7 +312,7 @@ fn secure_file(path: &Path) -> std::io::Result<()> {
         }
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
-    Ok(())
+    Ok(parent.canonicalize()?.join(filename))
 }
 
 fn fingerprint(path: &Path, dependencies: &[PathBuf]) -> Option<String> {

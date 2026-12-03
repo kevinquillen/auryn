@@ -138,7 +138,7 @@ mod tests {
         let config = config(fixtures());
         let worker = Indexer::start(config.clone(), Some(path.clone())).unwrap();
         let (cold, warning, _) = complete(&worker);
-        assert!(warning.is_none());
+        assert!(warning.is_none(), "{warning:?}");
         let worker = Indexer::start(config, Some(path)).unwrap();
         let IndexEvent::Snapshot(cached) = worker
             .receiver
@@ -149,7 +149,7 @@ mod tests {
         };
         assert_eq!(cached, cold.sessions);
         let (warm, warning, batches) = complete(&worker);
-        assert!(warning.is_none());
+        assert!(warning.is_none(), "{warning:?}");
         assert_eq!(warm.sessions, cold.sessions);
         assert_eq!(batches, 0);
     }
@@ -174,7 +174,7 @@ mod tests {
         let worker = Indexer::start(config, Some(path.clone())).unwrap();
         let (outcome, warning, _) = complete(&worker);
         assert_eq!(outcome.sessions.len(), 2);
-        assert!(warning.is_none());
+        assert!(warning.is_none(), "{warning:?}");
         assert_eq!(fs::read_to_string(path).unwrap(), "leave this file alone");
     }
 
@@ -199,7 +199,7 @@ mod tests {
         let worker = Indexer::start(config, None).unwrap();
         let (outcome, warning, batches) = complete(&worker);
         assert_eq!(outcome.sessions.len(), 400);
-        assert!(warning.is_none());
+        assert!(warning.is_none(), "{warning:?}");
         assert!(batches > 1);
     }
 }
