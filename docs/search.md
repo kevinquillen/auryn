@@ -67,3 +67,19 @@ reusing the interactive index over 10,000 synthetic sessions. The benchmark
 checks result parity and reports index preparation time and average query time.
 Set `AURYN_BENCH_SESSIONS` to change the session count. Timings are informational;
 automated tests check behavior without timing thresholds.
+
+Run `cargo bench --bench history` to measure 50,000 sessions loaded as a cached
+snapshot and through batches with an active text filter. Each scenario runs in a
+separate process and reports JSON with loading time, query time, the slowest
+filtered update, and resident and peak resident memory on Linux. Memory readings
+are `null` on platforms without `/proc/self/status`. `AURYN_BENCH_SESSIONS` also
+controls this benchmark's session count.
+
+Total loading time includes constructing the synthetic sessions. Snapshot
+preparation and per-batch timings isolate session-state updates.
+
+The history benchmark holds one session corpus plus its prepared search fields.
+It checks that incoming and changed conversations update the active filter.
+These measurements cover the UI's session and search state; they exclude file
+parsing, SQLite buffers, background-worker snapshots, and terminal rendering, so
+they are not a bound on the complete application's peak memory usage.

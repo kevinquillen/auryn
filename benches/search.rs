@@ -1,49 +1,10 @@
+mod support;
+
 use std::hint::black_box;
-use std::path::PathBuf;
 use std::time::Instant;
 
-use auryn::models::{MessagePreview, ProviderKind, Role, Session};
 use auryn::search::Filter;
 use auryn::tui::state::TuiState;
-
-fn sessions(count: usize) -> Vec<Session> {
-    let preview = "The service uses Postgres migrations in the staging environment. CI runs cargo test before release. ".repeat(8);
-    (0..count)
-        .map(|index| {
-            let provider = if index % 2 == 0 {
-                ProviderKind::Codex
-            } else {
-                ProviderKind::Claude
-            };
-            let native_id = format!("session-{index}");
-            Session {
-                id: Session::make_id(provider, &native_id),
-                provider,
-                provider_session_id: native_id,
-                session_name: if index % 5 == 0 {
-                    format!("Drupal service {index}")
-                } else {
-                    format!("Session {index}")
-                },
-                project_path: Some(PathBuf::from(format!(
-                    "/work/projects/project-{}",
-                    index % 30
-                ))),
-                date_began: None,
-                date_last_used: None,
-                message_count: 100,
-                preview_messages: (0..6)
-                    .map(|_| MessagePreview {
-                        role: Role::User,
-                        content: preview.clone(),
-                        timestamp: None,
-                    })
-                    .collect(),
-                source_path: PathBuf::from(format!("/sessions/{index}.jsonl")),
-            }
-        })
-        .collect()
-}
 
 fn main() {
     if cfg!(debug_assertions) {
@@ -54,7 +15,7 @@ fn main() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(10_000);
-    let sessions = sessions(count);
+    let sessions = support::sessions(count);
     let preview_bytes: usize = sessions
         .iter()
         .flat_map(|session| &session.preview_messages)
