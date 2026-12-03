@@ -1,18 +1,21 @@
 //! Composable session filtering and ranking.
 //!
 //! A [`Filter`] combines an optional free-text query with an optional provider
-//! restriction. Text matching is case-insensitive and term-wise conjunctive:
+//! restriction, exact project path, and UTC date bounds. Text matching is
+//! case-insensitive and term-wise conjunctive:
 //! each term must match either the session metadata (name, provider, project
 //! path) *fuzzily* or the conversation content as a *substring* (see
 //! [`crate::search::score`]). Matches are ranked best-first by summed score, so
 //! title hits surface above content-only hits. With no text query, results keep
 //! their incoming order (recency).
 
+use chrono::{DateTime, Utc};
 use fuzzy_matcher::skim::SkimMatcherV2;
+use std::path::{Path, PathBuf};
 
 use super::index::SearchFields;
 use super::score::PreparedQuery;
-use crate::models::{ProviderKind, Session};
+use crate::models::{DateField, ProviderKind, Session, SessionMetadata};
 use crate::search::score;
 
 /// A reusable, composable session filter.
@@ -22,6 +25,10 @@ pub struct Filter {
     pub text: Option<String>,
     /// Restrict to a single provider; `None` matches all providers.
     pub provider: Option<ProviderKind>,
+    pub project: Option<PathBuf>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub date_field: DateField,
 }
 
 impl Filter {
@@ -49,12 +56,56 @@ impl Filter {
 
     /// True when no constraints are active.
     pub fn is_empty(&self) -> bool {
-        self.text.is_none() && self.provider.is_none()
+        !self.has_text()
+            && self.provider.is_none()
+            && self.project.is_none()
+            && self.since.is_none()
+            && self.until.is_none()
+    }
+
+    pub fn has_text(&self) -> bool {
+        self.text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+    }
+
+    /// Matches exact project paths and a half-open UTC range, including its lower bound.
+    pub fn matches_metadata(&self, session: &SessionMetadata) -> bool {
+        self.matches_fields(
+            session.provider,
+            session.project_path.as_deref(),
+            session.date_began,
+            session.date_last_used,
+        )
+    }
+
+    fn matches_fields(
+        &self,
+        provider: ProviderKind,
+        project: Option<&Path>,
+        began: Option<DateTime<Utc>>,
+        used: Option<DateTime<Utc>>,
+    ) -> bool {
+        if self.provider.is_some_and(|expected| expected != provider)
+            || self
+                .project
+                .as_deref()
+                .is_some_and(|expected| Some(expected) != project)
+        {
+            return false;
+        }
+        if self.since.is_none() && self.until.is_none() {
+            return true;
+        }
+        self.date_field.resolve(began, used).is_some_and(|date| {
+            self.since.is_none_or(|since| date >= since)
+                && self.until.is_none_or(|until| date < until)
+        })
     }
 
     /// Tests a single session against this filter.
     pub fn matches(&self, session: &Session) -> bool {
-        if !self.matches_provider(session) {
+        if !self.matches_session_metadata(session) {
             return false;
         }
         let query = PreparedQuery::new(self.text.as_deref().unwrap_or_default());
@@ -67,9 +118,13 @@ impl Filter {
             .is_some()
     }
 
-    fn matches_provider(&self, session: &Session) -> bool {
-        self.provider
-            .is_none_or(|provider| session.provider == provider)
+    fn matches_session_metadata(&self, session: &Session) -> bool {
+        self.matches_fields(
+            session.provider,
+            session.project_path.as_deref(),
+            session.date_began,
+            session.date_last_used,
+        )
     }
 
     /// Returns the indices of matching sessions, ranked best-match-first. Ties
@@ -82,7 +137,7 @@ impl Filter {
         })
     }
 
-    /// Shares provider gating, query preparation, and stable ranking across search paths.
+    /// Shares structured filtering, query preparation, and stable ranking across search paths.
     pub(super) fn rank_indices_with(
         &self,
         sessions: &[Session],
@@ -93,14 +148,16 @@ impl Filter {
             return sessions
                 .iter()
                 .enumerate()
-                .filter_map(|(index, session)| self.matches_provider(session).then_some(index))
+                .filter_map(|(index, session)| {
+                    self.matches_session_metadata(session).then_some(index)
+                })
                 .collect();
         }
         let matcher = score::matcher();
         let mut scored: Vec<(usize, i64)> = sessions
             .iter()
             .enumerate()
-            .filter(|(_, session)| self.matches_provider(session))
+            .filter(|(_, session)| self.matches_session_metadata(session))
             .filter_map(|(i, session)| score_session(session, &query, &matcher).map(|sc| (i, sc)))
             .collect();
         scored.sort_by_key(|&(_, score)| std::cmp::Reverse(score));

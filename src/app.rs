@@ -11,6 +11,7 @@ use crate::cache::SessionCache;
 use crate::config::AppConfig;
 use crate::errors::{AurynError, Result};
 use crate::export::Transcript;
+use crate::metadata::{MetadataStore, Snapshot};
 use crate::models::{ProviderKind, Session};
 use crate::providers::{self, Provider};
 use crate::search::Filter;
@@ -89,6 +90,43 @@ impl App {
             }
         }
         summary
+    }
+
+    /// Publishes queryable metadata only after an uncancelled, successful scan.
+    pub fn index_sessions(
+        &self,
+        cache: &mut SessionCache<'_>,
+        store: &mut MetadataStore,
+        visit: &mut dyn FnMut(Session),
+    ) -> (ScanSummary, anyhow::Result<Snapshot>) {
+        let mut refresh = store.begin_refresh();
+        let mut write_error = None;
+        let summary = self.visit_sessions(cache, &mut |session| {
+            if write_error.is_none()
+                && let Ok(refresh) = &mut refresh
+                && let Err(error) = refresh.push(&session)
+            {
+                write_error = Some(error);
+            }
+            visit(session);
+        });
+        let snapshot = if cache.cancelled() {
+            Err(anyhow::anyhow!("metadata refresh cancelled"))
+        } else {
+            cache.finish();
+            if cache.cancelled() {
+                Err(anyhow::anyhow!("metadata refresh cancelled"))
+            } else if !summary.errors.is_empty() {
+                Err(anyhow::anyhow!(
+                    "metadata not published because provider scanning was incomplete"
+                ))
+            } else if let Some(error) = write_error {
+                Err(error)
+            } else {
+                refresh.and_then(|refresh| refresh.publish())
+            }
+        };
+        (summary, snapshot)
     }
 
     /// Separates cache entries by parser version, settings, and resolved roots.
@@ -227,6 +265,57 @@ mod tests {
             preview_messages: Vec::new(),
             source_path: PathBuf::from("/tmp/x"),
         }
+    }
+
+    #[test]
+    fn incomplete_provider_scans_preserve_the_last_complete_metadata_snapshot() {
+        struct FailedProvider;
+        impl Provider for FailedProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Fake
+            }
+            fn display_name(&self) -> &'static str {
+                "Failing"
+            }
+            fn scan(&self, _: &AppConfig) -> Result<Vec<Session>> {
+                Err(AurynError::provider("Failing", "scan failed"))
+            }
+            fn resume_command(&self, _: &Session, _: &AppConfig) -> Result<Command> {
+                unreachable!()
+            }
+            fn read_messages(
+                &self,
+                _: &Session,
+                _: &AppConfig,
+            ) -> Result<Vec<crate::models::MessagePreview>> {
+                unreachable!()
+            }
+        }
+        let mut store = MetadataStore::memory("scope".to_string()).unwrap();
+        let mut refresh = store.begin_refresh().unwrap();
+        refresh.push(&session("original", Some(100))).unwrap();
+        refresh.publish().unwrap();
+        let before = store.snapshot().unwrap();
+        let app = App {
+            config: AppConfig::default(),
+            providers: vec![
+                Box::new(crate::providers::fake::FakeProvider::new(None)),
+                Box::new(FailedProvider),
+            ],
+        };
+        let mut delivered = 0;
+        let (summary, snapshot) =
+            app.index_sessions(&mut SessionCache::disabled(), &mut store, &mut |_| {
+                delivered += 1
+            });
+        assert_eq!(summary.errors.len(), 1);
+        assert!(delivered > 0);
+        assert!(snapshot.is_err());
+        assert_eq!(store.snapshot().unwrap(), before);
+        assert_eq!(
+            store.page(&Filter::none(), 10, 0).unwrap()[0].id,
+            "original"
+        );
     }
 
     #[test]
