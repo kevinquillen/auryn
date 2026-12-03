@@ -9,17 +9,18 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
-use chrono::Utc;
-use clap::{Parser, Subcommand, ValueEnum};
+use chrono::{Local, Utc};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::app::{App, ScanOutcome};
 use crate::config::AppConfig;
 use crate::errors::{AurynError, Result};
 use crate::export;
 use crate::format;
-use crate::models::Session;
+use crate::models::{DateField, ProviderKind, Session};
 use crate::paths;
 use crate::search::Filter;
+use crate::summary::{self, GroupBy, period::RangeSpec, source::Source};
 
 /// Top-level CLI definition.
 #[derive(Debug, Parser)]
@@ -41,6 +42,8 @@ pub enum CommandKind {
         /// Emit machine-readable JSON instead of a table.
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        selection: SelectionArgs,
     },
     /// Filter sessions by free-text query over metadata and content.
     Filter {
@@ -48,12 +51,32 @@ pub enum CommandKind {
         query: String,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        selection: SelectionArgs,
     },
     /// Search sessions; an alias for `filter`.
     Search {
         query: String,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        selection: SelectionArgs,
+    },
+    /// Summarize sessions by time, project, repository, or provider.
+    Summarize {
+        #[command(flatten)]
+        selection: SelectionArgs,
+        /// Group by day, week, month, project, repo, provider, or none.
+        #[arg(long, default_value = "day")]
+        group_by: GroupBy,
+        #[arg(long, value_enum, default_value_t = SummaryFormat::Text)]
+        format: SummaryFormat,
+        /// Write to this file instead of standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Use the last completed index without scanning conversation files.
+        #[arg(long)]
+        cached: bool,
     },
     /// Resume a session using the provider's native CLI. The id must include its
     /// provider prefix, in the form provider:session_id.
@@ -81,6 +104,65 @@ pub enum CommandKind {
         #[command(subcommand)]
         action: ConfigAction,
     },
+}
+
+/// Structured session selection shared by listing, searching, and reporting.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SelectionArgs {
+    /// Inclusive local date (YYYY-MM-DD), or an RFC 3339 instant.
+    #[arg(long)]
+    since: Option<String>,
+    /// Inclusive local date, or an exclusive RFC 3339 instant.
+    #[arg(long)]
+    until: Option<String>,
+    /// Calendar days or weeks including today, such as 7d or 4w; all removes date bounds.
+    #[arg(long, conflicts_with_all = ["since", "until"])]
+    last: Option<String>,
+    /// Exact project path as recorded by the provider.
+    #[arg(long)]
+    project: Option<PathBuf>,
+    #[arg(long)]
+    provider: Option<ProviderKind>,
+    /// Choose last-used or began, falling back to the other date when absent.
+    #[arg(long, default_value = "last-used")]
+    by: DateField,
+}
+
+impl SelectionArgs {
+    fn filter(&self, default_days: Option<u64>) -> Result<Filter> {
+        let range = RangeSpec {
+            since: self.since.as_deref(),
+            until: self.until.as_deref(),
+            last: self.last.as_deref(),
+        }
+        .resolve(Utc::now(), &Local, default_days)?;
+        Ok(Filter {
+            provider: self.provider,
+            project: self.project.clone(),
+            since: range.since,
+            until: range.until_exclusive,
+            date_field: self.by,
+            ..Filter::none()
+        })
+    }
+}
+
+/// Presentation formats supported by the summary command.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SummaryFormat {
+    Text,
+    Md,
+    Json,
+}
+
+impl From<SummaryFormat> for summary::Format {
+    fn from(value: SummaryFormat) -> Self {
+        match value {
+            SummaryFormat::Text => Self::Text,
+            SummaryFormat::Md => Self::Markdown,
+            SummaryFormat::Json => Self::Json,
+        }
+    }
 }
 
 /// Output format for `auryn export`.
@@ -120,9 +202,24 @@ pub fn run() -> Result<i32> {
     let cli = Cli::parse();
     match cli.command {
         None => run_tui(),
-        Some(CommandKind::List { json }) => cmd_list(json),
-        Some(CommandKind::Filter { query, json }) => cmd_filter(&query, json),
-        Some(CommandKind::Search { query, json }) => cmd_filter(&query, json),
+        Some(CommandKind::List { json, selection }) => cmd_list(json, &selection),
+        Some(CommandKind::Filter {
+            query,
+            json,
+            selection,
+        }) => cmd_filter(&query, json, &selection),
+        Some(CommandKind::Search {
+            query,
+            json,
+            selection,
+        }) => cmd_filter(&query, json, &selection),
+        Some(CommandKind::Summarize {
+            selection,
+            group_by,
+            format,
+            out,
+            cached,
+        }) => cmd_summarize(&selection, group_by, format, out.as_deref(), cached),
         Some(CommandKind::Resume { session_id }) => cmd_resume(&session_id),
         Some(CommandKind::Export {
             session_id,
@@ -145,17 +242,54 @@ fn run_tui() -> Result<i32> {
     }
 }
 
-fn cmd_list(json: bool) -> Result<i32> {
+fn cmd_list(json: bool, selection: &SelectionArgs) -> Result<i32> {
+    let filter = selection.filter(None)?;
     let app = App::load()?;
-    let outcome = app.scan_all();
+    let outcome = if filter.is_empty() {
+        app.scan_all()
+    } else {
+        app.scan_filtered(&filter)
+    };
     emit_sessions(&outcome, json)
 }
 
-fn cmd_filter(query: &str, json: bool) -> Result<i32> {
+fn cmd_filter(query: &str, json: bool, selection: &SelectionArgs) -> Result<i32> {
+    let filter = selection.filter(None)?.with_text(query);
     let app = App::load()?;
-    let filter = Filter::none().with_text(query);
     let outcome = app.scan_filtered(&filter);
     emit_sessions(&outcome, json)
+}
+
+fn cmd_summarize(
+    selection: &SelectionArgs,
+    group: GroupBy,
+    format: SummaryFormat,
+    out: Option<&std::path::Path>,
+    cached: bool,
+) -> Result<i32> {
+    let filter = selection.filter(Some(7))?;
+    let app = App::load()?;
+    let path = paths::cache_file().ok();
+    let source = Source::prepare(&app, path.as_deref(), cached)?;
+    let report = source.report(&filter, group)?;
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    if let Some(path) = out {
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(path)?);
+        report.write_to(&mut writer, format.into())?;
+        writer.flush()?;
+        eprintln!("Wrote work summary to {}", path.display());
+    } else {
+        let stdout = std::io::stdout();
+        if let Err(error) = report.write_to(&mut stdout.lock(), format.into()) {
+            if is_broken_pipe(&error) {
+                return Ok(0);
+            }
+            return Err(error);
+        }
+    }
+    Ok(0)
 }
 
 fn cmd_resume(session_id: &str) -> Result<i32> {
@@ -412,7 +546,7 @@ mod tests {
         let cli = Cli::try_parse_from(["auryn", "list", "--json"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(CommandKind::List { json: true })
+            Some(CommandKind::List { json: true, .. })
         ));
     }
 
@@ -420,7 +554,7 @@ mod tests {
     fn cli_parses_filter_query() {
         let cli = Cli::try_parse_from(["auryn", "filter", "open tasks"]).unwrap();
         match cli.command {
-            Some(CommandKind::Filter { query, json }) => {
+            Some(CommandKind::Filter { query, json, .. }) => {
                 assert_eq!(query, "open tasks");
                 assert!(!json);
             }

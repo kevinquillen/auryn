@@ -86,6 +86,14 @@ fn base_command(args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.args(args);
     cmd.env("XDG_CONFIG_HOME", manifest.join("target/test-config-home"));
+    cmd.env(
+        "AURYN_CONFIG_DIR",
+        manifest.join("target/test-config-home/auryn"),
+    );
+    cmd.env(
+        "AURYN_CACHE_DIR",
+        manifest.join("target/test-cache-home/auryn"),
+    );
     cmd.env("AURYN_CLAUDE_DIR", manifest.join("target/test-no-claude"));
     cmd.env("AURYN_CODEX_DIR", manifest.join("target/test-no-codex"));
     cmd.env("AURYN_GEMINI_DIR", manifest.join("target/test-no-gemini"));
