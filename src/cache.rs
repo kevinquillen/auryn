@@ -343,3 +343,65 @@ fn fingerprint(path: &Path, dependencies: &[PathBuf]) -> Option<String> {
     }
     Some(parts.join("/"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::models::{MessagePreview, Role};
+    use crate::providers::{Provider, fake::FakeProvider};
+
+    #[test]
+    fn full_database_rolls_back_and_disables_persistence_without_losing_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("conversation.jsonl");
+        let database = dir.path().join("cache/sessions.sqlite3");
+        fs::write(&source, "original").unwrap();
+        let mut original = FakeProvider::new(None)
+            .scan(&AppConfig::default())
+            .unwrap()
+            .remove(0);
+        original.source_path = source.clone();
+        let mut cache = SessionCache::open(&database, "test".to_string()).unwrap();
+        cache.parse(ProviderKind::Fake, &source, &[], || Some(original.clone()));
+        cache.finish();
+        assert!(cache.warning().is_none(), "{:?}", cache.warning());
+
+        let connection = cache.connection.as_ref().unwrap();
+        let pages: u32 = connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        connection
+            .pragma_update(None, "max_page_count", pages)
+            .unwrap();
+        fs::write(&source, "larger conversation").unwrap();
+        let mut updated = original.clone();
+        updated.preview_messages = (0..6)
+            .map(|_| MessagePreview {
+                role: Role::User,
+                content: "x".repeat(2000),
+                timestamp: None,
+            })
+            .collect();
+        assert_eq!(
+            cache.parse(ProviderKind::Fake, &source, &[], || Some(updated.clone())),
+            Some(updated.clone())
+        );
+        cache.finish();
+        assert!(cache.warning().unwrap().contains("full"));
+        assert!(cache.connection.is_none());
+        assert_eq!(
+            cache.parse(ProviderKind::Fake, &source, &[], || Some(updated.clone())),
+            Some(updated.clone())
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "larger conversation");
+        drop(cache);
+
+        let mut cache = SessionCache::open(&database, "test".to_string()).unwrap();
+        assert_eq!(cache.load().unwrap(), vec![original]);
+        cache.parse(ProviderKind::Fake, &source, &[], || Some(updated.clone()));
+        cache.finish();
+        assert!(cache.warning().is_none(), "{:?}", cache.warning());
+        assert_eq!(cache.load().unwrap(), vec![updated]);
+    }
+}
