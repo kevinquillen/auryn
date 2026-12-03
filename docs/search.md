@@ -56,6 +56,7 @@ Press `/` to open the command line, then type a slash command:
 /provider <name>    show only one provider (or "all")
 /clear              clear all filters
 /refresh            rebuild the session index
+/summarize [group]   summarize every matching session across all pages
 /help               toggle help
 ```
 
@@ -63,6 +64,11 @@ A `/` entry whose first word is not a known command is treated as a quick filter
 so `/drupal` filters by "drupal". Press P to cycle the provider filter directly.
 
 Press Enter to apply the query, with the best matches first.
+
+Press S for a daily summary of the current results. `/summarize` also accepts
+`day`, `week`, `month`, `project`, `repo`, `provider`, or `none`. The report
+includes every match, including preview-only text matches, rather than just
+the visible page. See `docs/summarize.md` for summary navigation and freshness.
 
 ## Future work
 

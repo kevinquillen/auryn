@@ -114,8 +114,54 @@ The index is disposable. Deleting source conversations and refreshing removes
 them from future reports; this is not a permanent activity ledger. The database
 permissions and privacy limitations described in `SECURITY.md` still apply.
 
-This release adds the CLI report. The interactive summary view is separate
-follow-up work.
+## Interactive summaries
+
+In the TUI, press S to summarize the current filtered results by day, or use:
+
+```text
+/summarize
+/summarize week
+/summarize project
+/summarize repo
+/summarize provider
+```
+
+All CLI grouping dimensions are supported, including `month` and `none`.
+The TUI includes every matching session across all pages, using the same fuzzy
+metadata and preview text search as the list. It has no additional seven-day
+default: without filters, it summarizes all loaded sessions. Dates use the
+system-local timezone and last-used attribution with begin as a fallback.
+
+Reports run on a background worker. While a report builds, Esc or q returns
+immediately to the list and cancels the job. Enter in the summary view does
+not resume a hidden conversation. The current filter, selected session, and
+preview scroll are retained when returning to the list.
+
+Use arrows or j/k to scroll rows, PageUp/PageDown or Ctrl-u/Ctrl-d to scroll a
+page, and Home/End or g/G to reach the first/last group. S rebuilds the current
+grouping after completion. `/summarize <dimension>` changes the grouping.
+Filter commands return to the list; R returns and refreshes conversations.
+
+Each report is a captured snapshot. The view labels reports captured during
+indexing or after a failed scan as potentially incomplete. It also indicates
+when loaded results change; press S to rebuild. Opening a summary does not
+scan conversation files again or refresh the index. Repository grouping can
+read bounded Git marker files as described above.
+
+After a successful index, reports aggregate from the saved metadata snapshot,
+using matching session IDs and checking its revision. If another Auryn process
+changes the index, it falls back to the current loaded results. During indexing,
+with caching disabled, or when the saved index is unavailable, only matching
+metadata is copied into a private in-memory SQLite store on the worker. Preview
+text is never copied into the report job or its temporary store. This fallback
+does not persist data when caching is disabled.
+
+Capturing IDs or fallback metadata takes time and memory proportional to the
+number of matches. Aggregation runs off the UI thread, and rendering visits
+only the visible group rows. Reports retain all aggregate groups, so many
+distinct projects still increase report memory. The TUI continues to retain
+its session list and search index; this feature does not replace those with
+database-backed pagination.
 
 ## Performance validation
 
@@ -130,3 +176,12 @@ the metadata report path, not source discovery, index refresh, UI state, or
 preview search fields. Reports with more distinct groups inherently return
 more rows and use more memory. Timings are informational rather than CI
 thresholds.
+
+An isolated release-build terminal smoke test with 5,000 synthetic Claude
+sessions selected 1,667 preview-only matches. The daily report appeared in about
+52 ms; grouping those matches into 1,667 distinct projects took about 57 to
+60 ms, with similar timings for saved-index and cache-disabled paths. This
+includes event-loop polling and rendering on the test machine, after initial
+indexing. Navigation, terminal resize, cancellation, and partial snapshots were
+also exercised. Automated tests cover reaching the final row of 70,000 groups
+without imposing timing thresholds.
