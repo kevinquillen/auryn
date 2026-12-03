@@ -18,6 +18,9 @@ struct Pending {
     source: String,
     fingerprint: String,
     session: String,
+    used_seconds: Option<i64>,
+    used_nanos: Option<u32>,
+    name: Option<String>,
 }
 
 /// Reuses unchanged summaries while leaving conversation files authoritative.
@@ -25,6 +28,7 @@ pub struct SessionCache<'a> {
     connection: Option<Connection>,
     scope: String,
     pending: Vec<Pending>,
+    pending_bytes: usize,
     progress: Option<Progress<'a>>,
     cancelled: Arc<AtomicBool>,
     warning: Option<String>,
@@ -61,6 +65,7 @@ impl<'a> SessionCache<'a> {
             connection: None,
             scope: String::new(),
             pending: Vec::new(),
+            pending_bytes: 0,
             progress: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             warning: None,
@@ -85,20 +90,30 @@ impl<'a> SessionCache<'a> {
 
     /// Loads the last snapshot without walking or opening conversation files.
     pub fn load(&self) -> rusqlite::Result<Vec<Session>> {
+        let mut sessions = Vec::new();
+        self.visit_cached(&mut |session| sessions.push(session))?;
+        Ok(sessions)
+    }
+
+    /// Replays summaries in recency order without collecting the cached history.
+    pub fn visit_cached(&self, visit: &mut dyn FnMut(Session)) -> rusqlite::Result<()> {
         let Some(connection) = &self.connection else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let mut statement = connection.prepare(
-            "SELECT session FROM session_cache_v1 WHERE scope = ?1 AND session IS NOT NULL",
+            "SELECT session FROM session_cache_v1 WHERE scope = ?1 AND session IS NOT NULL
+             ORDER BY used_seconds DESC, used_nanos DESC, name ASC, key ASC",
         )?;
         let rows = statement.query_map([&self.scope], |row| row.get::<_, String>(0))?;
-        let mut sessions = Vec::new();
         for row in rows {
+            if self.cancelled() {
+                break;
+            }
             if let Ok(session) = serde_json::from_str(&row?) {
-                sessions.push(session);
+                visit(session);
             }
         }
-        Ok(sessions)
+        Ok(())
     }
 
     /// Parses only changed sources, including provider-specific supporting files.
@@ -147,13 +162,24 @@ impl<'a> SessionCache<'a> {
                     serde_json::to_string(&session),
                 )
             {
+                if self.pending_bytes.saturating_add(raw.len()) > 8 * 1024 * 1024 {
+                    self.flush();
+                }
+                self.pending_bytes += raw.len();
                 self.pending.push(Pending {
                     key,
                     source,
                     fingerprint,
                     session: raw,
+                    used_seconds: session
+                        .as_ref()
+                        .and_then(|s| s.date_last_used.map(|d| d.timestamp())),
+                    used_nanos: session
+                        .as_ref()
+                        .and_then(|s| s.date_last_used.map(|d| d.timestamp_subsec_nanos())),
+                    name: session.as_ref().map(|s| s.session_name.clone()),
                 });
-                if self.pending.len() >= 128 {
+                if self.pending.len() >= 128 || self.pending_bytes >= 8 * 1024 * 1024 {
                     self.flush();
                 }
             }
@@ -178,6 +204,7 @@ impl<'a> SessionCache<'a> {
 
     fn flush(&mut self) {
         let pending = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
         if pending.is_empty() {
             return;
         }
@@ -188,11 +215,12 @@ impl<'a> SessionCache<'a> {
             let transaction = connection.transaction()?;
             for entry in pending {
                 transaction.execute(
-                    "INSERT INTO session_cache_v1 (scope, key, source, fingerprint, session)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
+                    "INSERT INTO session_cache_v1 (scope, key, source, fingerprint, session, used_seconds, used_nanos, name)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT (scope, key) DO UPDATE SET
-                     source = excluded.source, fingerprint = excluded.fingerprint, session = excluded.session",
-                    params![self.scope, entry.key, entry.source, entry.fingerprint, entry.session],
+                     source = excluded.source, fingerprint = excluded.fingerprint, session = excluded.session,
+                     used_seconds = excluded.used_seconds, used_nanos = excluded.used_nanos, name = excluded.name",
+                    params![self.scope, entry.key, entry.source, entry.fingerprint, entry.session, entry.used_seconds, entry.used_nanos, entry.name],
                 )?;
             }
             transaction.commit()
@@ -251,8 +279,31 @@ fn open_database(path: &Path) -> rusqlite::Result<Connection> {
              source TEXT NOT NULL,
              fingerprint TEXT NOT NULL,
              session TEXT,
+             used_seconds INTEGER,
+             used_nanos INTEGER,
+             name TEXT,
              PRIMARY KEY (scope, key)
          );",
+    )?;
+    let has_recency = connection
+        .prepare("PRAGMA table_info(session_cache_v1)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == "used_seconds");
+    if !has_recency {
+        connection.execute_batch(
+            "BEGIN IMMEDIATE;
+             DELETE FROM session_cache_v1;
+             ALTER TABLE session_cache_v1 ADD COLUMN used_seconds INTEGER;
+             ALTER TABLE session_cache_v1 ADD COLUMN used_nanos INTEGER;
+             ALTER TABLE session_cache_v1 ADD COLUMN name TEXT;
+             COMMIT;",
+        )?;
+    }
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS session_cache_recency
+         ON session_cache_v1(scope, used_seconds DESC, used_nanos DESC, name ASC, key ASC);",
     )?;
     Ok(connection)
 }
@@ -350,6 +401,122 @@ mod tests {
     use crate::config::AppConfig;
     use crate::models::{MessagePreview, Role};
     use crate::providers::{Provider, fake::FakeProvider};
+
+    #[test]
+    fn legacy_cache_is_rebuilt_without_touching_conversation_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("conversation.jsonl");
+        fs::write(&source, "conversation contents").unwrap();
+        let path = dir.path().join("cache/sessions.sqlite3");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE session_cache_v1 (
+                scope TEXT NOT NULL, key TEXT NOT NULL, source TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, session TEXT, PRIMARY KEY (scope, key)
+             );
+             INSERT INTO session_cache_v1 VALUES ('scope', 'key', 'source', 'fingerprint', 'null');",
+        ).unwrap();
+        drop(connection);
+        let mut cache = SessionCache::open(&path, "scope".to_string()).unwrap();
+        assert!(cache.load().unwrap().is_empty());
+        let session = FakeProvider::new(None)
+            .scan(&AppConfig::default())
+            .unwrap()
+            .remove(0);
+        cache.parse(ProviderKind::Fake, &source, &[], || Some(session.clone()));
+        cache.finish();
+        assert_eq!(cache.load().unwrap(), vec![session]);
+        assert_eq!(fs::read_to_string(source).unwrap(), "conversation contents");
+    }
+
+    #[test]
+    fn cached_cursor_orders_fractional_dates_and_can_stop_after_one_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache/sessions.sqlite3");
+        let mut cache = SessionCache::open(&path, "scope".to_string()).unwrap();
+        let template = FakeProvider::new(None)
+            .scan(&AppConfig::default())
+            .unwrap()
+            .remove(0);
+        for (index, date) in [None, Some(1), Some(2), Some(2)].into_iter().enumerate() {
+            let source = dir.path().join(format!("{index}.json"));
+            fs::write(&source, "source").unwrap();
+            let mut session = template.clone();
+            session.id = index.to_string();
+            session.session_name = if index == 2 { "B" } else { "A" }.to_string();
+            session.date_last_used =
+                date.map(|nanos| chrono::DateTime::from_timestamp(100, nanos).unwrap());
+            cache.parse(ProviderKind::Fake, &source, &[], || Some(session));
+        }
+        cache.finish();
+        cache
+            .connection
+            .as_ref()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO session_cache_v1 (scope, key, source, fingerprint, session)
+             VALUES ('scope', 'sql-null', 'source', 'fingerprint', NULL),
+                    ('scope', 'invalid-json', 'source', 'fingerprint', 'invalid');",
+            )
+            .unwrap();
+        assert_eq!(
+            cache
+                .load()
+                .unwrap()
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["3", "2", "1", "0"]
+        );
+        let plan: String = cache
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT session FROM session_cache_v1 WHERE scope = ?1 AND session IS NOT NULL
+             ORDER BY used_seconds DESC, used_nanos DESC, name ASC, key ASC",
+                ["scope"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("session_cache_recency"), "{plan}");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        cache.set_cancellation(Arc::clone(&cancelled));
+        let mut visited = Vec::new();
+        cache
+            .visit_cached(&mut |session| {
+                visited.push(session.id);
+                cancelled.store(true, Ordering::Relaxed);
+            })
+            .unwrap();
+        assert_eq!(visited, ["3"]);
+    }
+
+    #[test]
+    fn pending_preview_bytes_are_flushed_before_the_record_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = SessionCache::open(
+            &dir.path().join("cache/sessions.sqlite3"),
+            "scope".to_string(),
+        )
+        .unwrap();
+        let mut session = FakeProvider::new(None)
+            .scan(&AppConfig::default())
+            .unwrap()
+            .remove(0);
+        session.preview_messages[0].content = "x".repeat(5 * 1024 * 1024);
+        for index in 0..2 {
+            let source = dir.path().join(format!("{index}.json"));
+            fs::write(&source, "source").unwrap();
+            cache.parse(ProviderKind::Fake, &source, &[], || Some(session.clone()));
+        }
+        assert_eq!(cache.pending.len(), 1);
+        assert!(cache.pending_bytes < 8 * 1024 * 1024);
+        assert_eq!(cache.load().unwrap().len(), 1);
+        cache.finish();
+        assert_eq!(cache.load().unwrap().len(), 2);
+    }
 
     #[test]
     fn full_database_rolls_back_and_disables_persistence_without_losing_sessions() {
