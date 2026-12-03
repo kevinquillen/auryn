@@ -74,6 +74,10 @@ changes. Parser versions, configuration, and resolved provider roots separate
 cache entries. Deleted sources are removed after indexing confirms they no
 longer exist. A cached session can briefly be stale while refresh is running.
 
+Cached rows and parsed sessions reach the UI in bounded batches. The indexing
+worker does not retain a second complete session list. The UI still loads all
+session summaries and previews into memory for browsing and search.
+
 The SQLite database lives in the platform cache directory:
 
 | Platform | Default path |
@@ -93,9 +97,10 @@ cache. To remove cached content, close all Auryn instances and delete the Auryn
 cache directory shown above. A later launch recreates it if caching is enabled.
 Deleting cache files does not guarantee secure erasure from backups or storage.
 
-A missing or corrupt database is rebuilt. If the cache cannot be opened or
-updated, Auryn continues scanning without persistence and shows a status
-message. Non-interactive commands continue reading provider files directly.
+A missing, corrupt, or older cache without recency columns is rebuilt. If the
+cache cannot be opened or updated, Auryn continues scanning without persistence
+and shows a status message. Non-interactive commands continue reading provider
+files directly.
 
 ## Environment overrides
 
