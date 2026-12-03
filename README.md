@@ -76,6 +76,7 @@ In the TUI:
 * Enter resumes the selected session
 * `/` opens the command line (slash commands)
 * P cycles the provider filter
+* S opens a work summary of every matching session across all pages
 * R refreshes the session index
 * D toggles session details
 * `?` shows help
@@ -113,6 +114,8 @@ project, repository, or provider. It aggregates local metadata, combines Git
 worktrees, and supports text, Markdown, and JSON output. Date, project, and
 provider flags also work on `list`, `filter`, and `search`. See
 `docs/summarize.md` for date rules, cache freshness, and metric limitations.
+In the TUI, press S or enter `/summarize project` to report on the current
+filtered results. Esc returns to the conversation list.
 
 ## Export
 
