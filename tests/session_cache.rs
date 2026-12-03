@@ -247,6 +247,60 @@ fn copilot_workspace_updates_refresh_cached_titles() {
 }
 
 #[test]
+fn gemini_metadata_changes_during_scanning_do_not_persist_stale_project_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("sessions/project");
+    let chats = project.join("chats");
+    fs::create_dir_all(&chats).unwrap();
+    for (source, destination) in [
+        (
+            "alpha/chats/session-2026-06-10T17-32-14d31fca.jsonl",
+            "session-alpha.jsonl",
+        ),
+        (
+            "service/chats/session-2026-06-04T09-00-62dda76c.jsonl",
+            "session-service.jsonl",
+        ),
+    ] {
+        fs::copy(fixtures("gemini").join(source), chats.join(destination)).unwrap();
+    }
+    let metadata = project.join(".project_root");
+    fs::write(&metadata, "/old/project").unwrap();
+    let database = dir.path().join("cache/sessions.sqlite3");
+    let mut cache = SessionCache::open(&database, "scope".to_string()).unwrap();
+    let changed = Cell::new(false);
+    cache.set_progress(|_| {
+        if !changed.replace(true) {
+            fs::write(&metadata, "/new/project").unwrap();
+        }
+    });
+    let provider = GeminiProvider::new(Some(dir.path().join("sessions")));
+    assert_eq!(
+        provider
+            .scan_cached(&AppConfig::default(), &mut cache)
+            .unwrap()
+            .len(),
+        2
+    );
+    cache.finish();
+    drop(cache);
+
+    let mut cache = SessionCache::open(&database, "scope".to_string()).unwrap();
+    for _ in 0..2 {
+        let sessions = provider
+            .scan_cached(&AppConfig::default(), &mut cache)
+            .unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(
+            sessions
+                .iter()
+                .all(|session| session.project_path.as_deref() == Some(Path::new("/new/project")))
+        );
+        cache.finish();
+    }
+}
+
+#[test]
 fn cancellation_stops_scanning_between_conversations() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

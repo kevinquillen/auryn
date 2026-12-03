@@ -127,7 +127,6 @@ impl Provider for GeminiProvider {
             if !chats.is_dir() {
                 continue;
             }
-            let project_root = read_project_root(&project_dir);
             let mut files = jsonl_files(&chats);
             sort_by_modified(&mut files);
             for file in files {
@@ -138,7 +137,10 @@ impl Provider for GeminiProvider {
                     ProviderKind::Gemini,
                     &file,
                     &[project_dir.join(".project_root")],
-                    || parse_session(&file, project_root.as_deref(), config),
+                    || {
+                        let project_root = read_project_root(&project_dir);
+                        parse_session(&file, project_root.as_deref(), config)
+                    },
                 ) {
                     sessions.push(session);
                 }

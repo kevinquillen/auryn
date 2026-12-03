@@ -87,7 +87,7 @@ impl App {
             .collect();
         Ok(serde_json::to_string(&(
             env!("CARGO_PKG_VERSION"),
-            1,
+            2,
             &self.config,
             roots,
         ))?)
