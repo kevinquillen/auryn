@@ -88,6 +88,9 @@ auryn list                 # list all sessions
 auryn list --json          # machine-readable output
 auryn filter "open tasks"  # filter by text
 auryn search "config"      # alias for filter
+auryn summarize             # last seven local calendar days, grouped by day
+auryn summarize --last 30d --group-by repo --format md
+auryn summarize --cached --last all --format json
 auryn resume <session-id>  # resume a session by id
 auryn export <session-id>             # export a full conversation as Markdown
 auryn export <session-id> --format json
@@ -104,6 +107,12 @@ auryn config edit          # open the config in $EDITOR
 Search matches session metadata (name, provider, project path) fuzzily and
 recent conversation content (the preview turns) as a case-insensitive substring,
 and ranks the best matches first. See `docs/search.md`.
+
+`auryn summarize` reports session and message totals by day, week, month,
+project, repository, or provider. It aggregates local metadata, combines Git
+worktrees, and supports text, Markdown, and JSON output. Date, project, and
+provider flags also work on `list`, `filter`, and `search`. See
+`docs/summarize.md` for date rules, cache freshness, and metric limitations.
 
 ## Export
 
@@ -144,6 +153,7 @@ running as your account or an administrator.
 * `docs/providers.md` - how each provider is discovered and resumed
 * `docs/search.md` - search and filtering behavior
 * `docs/export.md` - exporting a conversation as Markdown or JSON
+* `docs/summarize.md` - work reports and shared session selection
 * `docs/release.md` - release and packaging process
 * `docs/adr/` - architectural decision records
 
