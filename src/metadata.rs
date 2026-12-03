@@ -188,7 +188,11 @@ impl MetadataStore {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    fn where_clause(&self, filter: &Filter) -> anyhow::Result<(String, Vec<Value>)> {
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub(crate) fn where_clause(&self, filter: &Filter) -> anyhow::Result<(String, Vec<Value>)> {
         ensure!(
             !filter.has_text(),
             "metadata queries do not support fuzzy text search"

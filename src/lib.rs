@@ -19,4 +19,5 @@ pub mod models;
 pub mod paths;
 pub mod providers;
 pub mod search;
+pub mod summary;
 pub mod tui;
