@@ -16,7 +16,7 @@ use crate::models::Session;
 pub(super) enum IndexEvent {
     Cached(Vec<Session>),
     Batch(Vec<Session>),
-    Complete(ScanSummary, Option<String>),
+    Complete(ScanSummary, Option<String>, Option<i64>),
 }
 
 pub(super) struct Indexer {
@@ -74,15 +74,19 @@ impl Indexer {
                     warning = Some(format!("Cache unavailable: {error}"));
                 }
                 batches.flush(true);
+                let mut published_revision = None;
                 let outcome = if let Some(store) = &mut metadata {
                     let (outcome, snapshot) =
                         app.index_sessions(&mut cache, store, &mut |session| {
                             batches.push(session, false)
                         });
-                    if let Err(error) = snapshot {
-                        warning.get_or_insert_with(|| {
-                            format!("Session metadata unavailable: {error}")
-                        });
+                    match snapshot {
+                        Ok(snapshot) => published_revision = Some(snapshot.revision),
+                        Err(error) => {
+                            warning.get_or_insert_with(|| {
+                                format!("Session metadata unavailable: {error}")
+                            });
+                        }
                     }
                     outcome
                 } else {
@@ -100,7 +104,7 @@ impl Indexer {
                 if let Some(error) = cache.warning() {
                     warning = Some(format!("Cache unavailable: {error}"));
                 }
-                let _ = sender.send(IndexEvent::Complete(outcome, warning));
+                let _ = sender.send(IndexEvent::Complete(outcome, warning, published_revision));
             })?;
         Ok(Self {
             receiver,
@@ -249,7 +253,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap()
             {
-                IndexEvent::Complete(outcome, warning) => {
+                IndexEvent::Complete(outcome, warning, _) => {
                     assert_eq!(outcome.session_count, sessions.len());
                     App::normalize_sessions(&mut sessions);
                     return (

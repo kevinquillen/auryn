@@ -8,6 +8,7 @@
 //! as a quick free-text filter, matching the spec's "/ Filter" affordance.
 
 use crate::models::ProviderKind;
+use crate::summary::GroupBy;
 
 /// Metadata describing one slash command, used to drive the `/help` overlay.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +41,11 @@ pub const REGISTRY: &[CommandSpec] = &[
         description: "Rebuild the session index.",
     },
     CommandSpec {
+        name: "summarize",
+        args: "[dimension]",
+        description: "Summarize every matching session (default: day).",
+    },
+    CommandSpec {
         name: "help",
         args: "",
         description: "Toggle this help.",
@@ -59,6 +65,7 @@ pub enum ParsedCommand {
     Help,
     /// Rebuild the session index.
     Refresh,
+    Summarize(GroupBy),
     /// Nothing actionable (empty input).
     Empty,
     /// A recognized command with an invalid argument; carries a user message.
@@ -85,6 +92,16 @@ pub fn parse(input: &str) -> ParsedCommand {
         "help" => ParsedCommand::Help,
         "refresh" => ParsedCommand::Refresh,
         "provider" => parse_provider(rest),
+        "summarize" => {
+            if rest.is_empty() {
+                ParsedCommand::Summarize(GroupBy::Day)
+            } else {
+                match rest.parse::<GroupBy>() {
+                    Ok(group) => ParsedCommand::Summarize(group),
+                    Err(error) => ParsedCommand::Invalid(error),
+                }
+            }
+        }
         // Unknown command: treat the full body as a quick filter query.
         _ => ParsedCommand::Filter(body.to_string()),
     }
@@ -146,6 +163,27 @@ mod tests {
         assert_eq!(parse("/clear"), ParsedCommand::Clear);
         assert_eq!(parse("/help"), ParsedCommand::Help);
         assert_eq!(parse("/refresh"), ParsedCommand::Refresh);
+    }
+
+    #[test]
+    fn summary_commands_validate_dimensions_without_changing_the_filter() {
+        assert_eq!(parse("/summarize"), ParsedCommand::Summarize(GroupBy::Day));
+        for name in [
+            "day", "week", "month", "project", "repo", "provider", "none",
+        ] {
+            assert_eq!(
+                parse(&format!("/summarize {name}")),
+                ParsedCommand::Summarize(name.parse().unwrap())
+            );
+        }
+        assert!(matches!(
+            parse("/summarize unknown"),
+            ParsedCommand::Invalid(_)
+        ));
+        assert!(matches!(
+            parse("/summarize day extra"),
+            ParsedCommand::Invalid(_)
+        ));
     }
 
     #[test]

@@ -43,6 +43,13 @@ fn role_color(role: Role) -> Color {
 
 /// Draws the complete interface for the current state.
 pub fn render(frame: &mut Frame, state: &TuiState) {
+    if state.summary().is_some() {
+        render_summary(frame, state);
+        if state.show_help() {
+            render_help(frame);
+        }
+        return;
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -61,6 +68,154 @@ pub fn render(frame: &mut Frame, state: &TuiState) {
     if state.show_help() {
         render_help(frame);
     }
+}
+
+pub(super) fn summary_rows(area: Rect) -> usize {
+    usize::from(area.height.saturating_sub(11)).max(1)
+}
+
+/// Renders only the visible bucket rows, keeping large report scrolling independent of group count.
+fn render_summary(frame: &mut Frame, state: &TuiState) {
+    let Some(summary) = state.summary() else {
+        return;
+    };
+    let area = frame.area();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" Work summary: {} ", summary.group().as_str()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let chunks = Layout::vertical([
+        Constraint::Length(6),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    let context = &summary.context;
+    let filter = &context.filter;
+    let mut constraints = Vec::new();
+    if let Some(text) = &filter.text {
+        constraints.push(format!("Text: {}", crate::summary::plain_label(text)));
+    }
+    if let Some(provider) = filter.provider {
+        constraints.push(format!("Provider: {}", provider.display_name()));
+    }
+    if let Some(project) = &filter.project {
+        constraints.push(format!(
+            "Project: {}",
+            crate::summary::plain_label(&project.to_string_lossy())
+        ));
+    }
+    let filters = if constraints.is_empty() {
+        "Filter: all loaded sessions".to_string()
+    } else {
+        constraints.join(" | ")
+    };
+    let mut header = vec![
+        Line::from(format!(
+            "Captured {} | {} {} across all pages",
+            context.captured_at.format("%Y-%m-%d %H:%M:%S UTC"),
+            context.matched,
+            if context.matched == 1 {
+                "match"
+            } else {
+                "matches"
+            }
+        )),
+        Line::from(filters),
+    ];
+    if let Some(report) = summary.report() {
+        let totals = &report.totals.counts;
+        header.push(Line::from(format!(
+            "{} sessions | {} messages | {} projects | {} providers | {} days represented",
+            totals.session_count,
+            totals.message_count,
+            totals.project_count,
+            totals.provider_count,
+            totals.attributed_days
+        )));
+        header.push(Line::from(match report.totals.session_span_seconds {
+            Some(seconds) => format!("Session span: {seconds} seconds (not time worked)"),
+            None => "Session span: unknown (not time worked)".to_string(),
+        }));
+    } else {
+        header.push(Line::from(if summary.loading() {
+            "Building summary..."
+        } else {
+            "Summary unavailable"
+        }));
+        header.push(Line::from(""));
+    }
+    let notice = match (context.partial, state.summary_changed(), context.fallback) {
+        (Some(_), true, _) => "Partial snapshot; results changed. S rebuilds when ready.",
+        (Some(partial), false, _) => partial,
+        (None, true, _) => "Results changed; S rebuilds this snapshot.",
+        (None, false, true) => "Saved index unavailable; showing loaded results.",
+        _ => "",
+    };
+    header.push(Line::styled(notice, Style::default().fg(Color::Yellow)));
+    header.push(Line::styled(
+        format!(
+            "Dates: {} (system local); messages cover whole sessions.",
+            filter.date_field.as_str()
+        ),
+        Style::default().add_modifier(Modifier::DIM),
+    ));
+    frame.render_widget(Paragraph::new(header), chunks[0]);
+
+    if let Some(report) = summary.report() {
+        if report.buckets.is_empty() {
+            frame.render_widget(
+                Paragraph::new("No matching sessions in this snapshot."),
+                chunks[1],
+            );
+        } else {
+            let visible = usize::from(chunks[1].height.saturating_sub(1));
+            let rows = report
+                .buckets
+                .iter()
+                .skip(summary.scroll())
+                .take(visible)
+                .map(|bucket| {
+                    Row::new([
+                        crate::summary::plain_label(&bucket.label),
+                        bucket.counts.session_count.to_string(),
+                        bucket.counts.message_count.to_string(),
+                    ])
+                });
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Min(10),
+                    Constraint::Length(10),
+                    Constraint::Length(14),
+                ],
+            )
+            .header(
+                Row::new(["Group", "Sessions", "Messages"])
+                    .style(Style::default().add_modifier(Modifier::BOLD)),
+            )
+            .column_spacing(2);
+            frame.render_widget(table, chunks[1]);
+        }
+    } else {
+        let message = summary
+            .error()
+            .map(crate::summary::plain_label)
+            .unwrap_or_else(|| {
+                "Building summary in the background. Esc returns to sessions.".to_string()
+            });
+        frame.render_widget(
+            Paragraph::new(message).wrap(Wrap { trim: false }),
+            chunks[1],
+        );
+    }
+    render_status(frame, chunks[2], state);
+    frame.render_widget(
+        Paragraph::new("Esc/q Back | S Update | Arrows Scroll | PgUp/PgDn | Home/End | /summarize"),
+        chunks[3],
+    );
 }
 
 fn render_table(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -194,10 +349,16 @@ fn preview_text(session: &Session, show_details: bool) -> Text<'static> {
 }
 
 fn render_status(frame: &mut Frame, area: Rect, state: &TuiState) {
+    if area.is_empty() {
+        return;
+    }
     let line = if state.mode() == Mode::Command {
         // Show the command line being edited and place the cursor at its end.
         let text = format!("/{}", state.input());
-        frame.set_cursor_position((area.x + text.len() as u16, area.y));
+        let column = Line::from(text.as_str())
+            .width()
+            .min(usize::from(area.width.saturating_sub(1))) as u16;
+        frame.set_cursor_position((area.x.saturating_add(column), area.y));
         Line::from(text)
     } else {
         let mut spans = Vec::new();
@@ -216,7 +377,7 @@ fn render_status(frame: &mut Frame, area: Rect, state: &TuiState) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect) {
-    let hint = "Enter Resume   / Filter   P Provider   PgUp/PgDn Page   R Refresh   D Details   ? Help   Q Quit";
+    let hint = "Enter Resume   / Filter   P Provider   S Summary   PgUp/PgDn Page   R Refresh   D Details   ? Help   Q Quit";
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             hint,
@@ -356,5 +517,88 @@ mod tests {
         let text = render_to_string(&state);
         assert!(text.contains("Slash commands"));
         assert!(text.contains("/provider"));
+    }
+
+    #[test]
+    fn summary_loading_partial_and_error_states_render_without_preview_content() {
+        let mut state = TuiState::new(vec![session()]);
+        state.begin_scan();
+        let request = state.open_summary(crate::summary::GroupBy::Day, false);
+        let text = render_to_string(&state);
+        assert!(text.contains("Work summary: day"));
+        assert!(text.contains("Building summary"));
+        assert!(text.contains("may be incomplete"));
+        assert!(text.contains("1 match across all pages"));
+        assert!(!text.contains("review the open tasks"));
+        state.complete_summary(request, Err("Unable to read summary data".to_string()));
+        let text = render_to_string(&state);
+        assert!(text.contains("Unable to read summary data"));
+        assert!(text.contains("Esc/q Back"));
+    }
+
+    #[test]
+    fn summary_counts_and_changed_results_are_visible_after_completion() {
+        let mut state = TuiState::new(vec![session()]);
+        let request = state.open_summary(crate::summary::GroupBy::None, false);
+        let mut store = crate::metadata::MetadataStore::memory("view".to_string()).unwrap();
+        let mut refresh = store.begin_refresh().unwrap();
+        refresh.push(&session()).unwrap();
+        refresh.publish().unwrap();
+        let report = crate::summary::Report::build(
+            &store,
+            &crate::search::Filter::none(),
+            crate::summary::GroupBy::None,
+        )
+        .unwrap();
+        state.complete_summary(request, Ok(Box::new(report)));
+        assert!(render_to_string(&state).contains("87 messages"));
+        let mut updated = session();
+        updated.message_count += 1;
+        state.merge_sessions(vec![updated]);
+        assert!(render_to_string(&state).contains("Results changed; S rebuilds"));
+    }
+
+    #[test]
+    fn summary_and_command_cursor_survive_small_resized_terminals() {
+        let mut state = TuiState::new(vec![session()]);
+        state.open_summary(crate::summary::GroupBy::Day, false);
+        state.enter_command();
+        for character in "summarize provider".chars() {
+            state.push_input(character);
+        }
+        for (width, height) in [(0, 0), (1, 1), (8, 4), (20, 12)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| render(frame, &state)).unwrap();
+        }
+    }
+
+    #[test]
+    fn summary_last_page_renders_the_final_group_in_a_large_report() {
+        let mut store = crate::metadata::MetadataStore::memory("view".to_string()).unwrap();
+        let mut refresh = store.begin_refresh().unwrap();
+        refresh.push(&session()).unwrap();
+        refresh.publish().unwrap();
+        let mut report = crate::summary::Report::build(
+            &store,
+            &crate::search::Filter::none(),
+            crate::summary::GroupBy::Project,
+        )
+        .unwrap();
+        let template = report.buckets[0].clone();
+        report.buckets = (0..70_000)
+            .map(|index| {
+                let mut bucket = template.clone();
+                bucket.label = format!("project-{index:05}");
+                bucket
+            })
+            .collect();
+        let mut state = TuiState::new(vec![session()]);
+        let request = state.open_summary(crate::summary::GroupBy::Project, false);
+        state.complete_summary(request, Ok(Box::new(report)));
+        state.summary_page_size(summary_rows(Rect::new(0, 0, 100, 30)));
+        state.summary_last();
+        let text = render_to_string(&state);
+        assert!(text.contains("project-69999"));
+        assert!(!text.contains("project-00000"));
     }
 }
