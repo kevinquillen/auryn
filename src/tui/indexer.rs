@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::app::{App, ScanSummary};
 use crate::cache::SessionCache;
 use crate::config::AppConfig;
+use crate::metadata::MetadataStore;
 use crate::models::Session;
 
 pub(super) enum IndexEvent {
@@ -35,8 +36,9 @@ impl Indexer {
                 let mut warning = None;
                 let mut cache = if app.config().cache_enabled {
                     match path
+                        .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("cache directory unavailable"))
-                        .and_then(|path| SessionCache::open(&path, app.cache_scope()?))
+                        .and_then(|path| SessionCache::open(path, app.cache_scope()?))
                     {
                         Ok(cache) => cache,
                         Err(error) => {
@@ -47,19 +49,54 @@ impl Indexer {
                 } else {
                     SessionCache::disabled()
                 };
+                let mut metadata = if app.config().cache_enabled {
+                    path.as_ref().and_then(|path| {
+                        match app
+                            .cache_scope()
+                            .map_err(anyhow::Error::from)
+                            .and_then(|scope| MetadataStore::open(path, scope))
+                        {
+                            Ok(store) => Some(store),
+                            Err(error) => {
+                                warning.get_or_insert_with(|| {
+                                    format!("Session metadata unavailable: {error}")
+                                });
+                                None
+                            }
+                        }
+                    })
+                } else {
+                    None
+                };
                 cache.set_cancellation(Arc::clone(&worker_cancelled));
                 let mut batches = Batches::new(sender.clone(), Arc::clone(&worker_cancelled));
                 if let Err(error) = cache.visit_cached(&mut |session| batches.push(session, true)) {
                     warning = Some(format!("Cache unavailable: {error}"));
                 }
                 batches.flush(true);
-                let outcome =
-                    app.visit_sessions(&mut cache, &mut |session| batches.push(session, false));
+                let outcome = if let Some(store) = &mut metadata {
+                    let (outcome, snapshot) =
+                        app.index_sessions(&mut cache, store, &mut |session| {
+                            batches.push(session, false)
+                        });
+                    if let Err(error) = snapshot {
+                        warning.get_or_insert_with(|| {
+                            format!("Session metadata unavailable: {error}")
+                        });
+                    }
+                    outcome
+                } else {
+                    let outcome =
+                        app.visit_sessions(&mut cache, &mut |session| batches.push(session, false));
+                    if !cache.cancelled() {
+                        cache.finish();
+                    }
+                    outcome
+                };
                 batches.flush(false);
                 if worker_cancelled.load(Ordering::Relaxed) {
                     return;
                 }
-                cache.finish();
                 if let Some(error) = cache.warning() {
                     warning = Some(format!("Cache unavailable: {error}"));
                 }
@@ -254,6 +291,48 @@ mod tests {
         assert!(warning.is_none(), "{warning:?}");
         assert_eq!(warm.sessions, cold.sessions);
         assert!(batches > 0);
+    }
+
+    #[test]
+    fn background_indexing_publishes_queryable_metadata_without_a_second_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        let config = config(fixtures());
+        let scope = App::with_config(config.clone()).cache_scope().unwrap();
+        let worker = Indexer::start(config, Some(path.clone())).unwrap();
+        let (outcome, warning, _) = complete(&worker);
+        assert!(warning.is_none(), "{warning:?}");
+        let metadata = MetadataStore::open(&path, scope).unwrap();
+        assert_eq!(
+            metadata.snapshot().unwrap().unwrap().session_count,
+            outcome.sessions.len()
+        );
+        assert_eq!(
+            metadata
+                .page(&crate::search::Filter::none(), 25, 0)
+                .unwrap(),
+            outcome
+                .sessions
+                .iter()
+                .map(crate::models::SessionMetadata::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn unsupported_metadata_schema_preserves_progressive_session_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        drop(SessionCache::open(&path, "scope".to_string()).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 100)
+            .unwrap();
+        let worker = Indexer::start(config(fixtures()), Some(path)).unwrap();
+        let (outcome, warning, batches) = complete(&worker);
+        assert_eq!(outcome.sessions.len(), 2);
+        assert!(batches > 0);
+        assert!(warning.unwrap().contains("metadata schema 100"));
     }
 
     #[test]
