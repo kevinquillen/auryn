@@ -53,7 +53,10 @@ manual editing of the formula is required.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on pushes and pull requests: formatting check,
-clippy, and the test suite on Linux, macOS, and Windows. It also builds all five
+clippy, and the test suite on Linux, macOS, and Windows. A separate job runs all
+test targets with Rust 1.88.0 and the committed lockfile to verify the minimum
+supported version declared in `Cargo.toml`. Release builds continue using stable
+Rust. CI also builds all five
 release targets using `.github/actions/build-release`, the same composite action
 used by the release workflow. That action builds the optimized binary, runs the
 SQLite cache integration tests on the target, runs `--version`, and checks that
