@@ -82,11 +82,23 @@ pub(crate) struct SessionGroup(ProviderKind, String, i64);
 
 /// Identifies sessions that native list rules present as a single conversation.
 pub(crate) fn session_group(session: &Session) -> Option<SessionGroup> {
-    if session.provider != ProviderKind::Gemini {
+    session_group_fields(
+        session.provider,
+        session.project_path.as_deref(),
+        session.date_began,
+    )
+}
+
+pub(crate) fn session_group_fields(
+    provider: ProviderKind,
+    project: Option<&std::path::Path>,
+    began: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<SessionGroup> {
+    if provider != ProviderKind::Gemini {
         return None;
     }
-    gemini::lineage_key(session)
-        .map(|(project, began)| SessionGroup(session.provider, project, began))
+    gemini::lineage_key(project, began)
+        .map(|(project, began)| SessionGroup(provider, project, began))
 }
 
 /// Chooses the same survivor as collecting and normalizing a complete scan.

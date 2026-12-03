@@ -229,7 +229,7 @@ pub(crate) fn collapse_forks(sessions: Vec<Session>) -> Vec<Session> {
     let mut newest: HashMap<(String, i64), Session> = HashMap::new();
     let mut ungrouped: Vec<Session> = Vec::new();
     for session in sessions {
-        let Some(key) = lineage_key(&session) else {
+        let Some(key) = lineage_key(session.project_path.as_deref(), session.date_began) else {
             ungrouped.push(session);
             continue;
         };
@@ -244,11 +244,12 @@ pub(crate) fn collapse_forks(sessions: Vec<Session>) -> Vec<Session> {
 }
 
 /// Shares fork identity between collected scans and streaming reconciliation.
-pub(crate) fn lineage_key(session: &Session) -> Option<(String, i64)> {
-    let began = session.date_began?;
-    let project = session
-        .project_path
-        .as_ref()
+pub(crate) fn lineage_key(
+    project: Option<&Path>,
+    began: Option<DateTime<Utc>>,
+) -> Option<(String, i64)> {
+    let began = began?;
+    let project = project
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
     Some((project, began.timestamp()))
