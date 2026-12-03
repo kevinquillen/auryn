@@ -78,6 +78,13 @@ Cached rows and parsed sessions reach the UI in bounded batches. The indexing
 worker does not retain a second complete session list. The UI still loads all
 session summaries and previews into memory for browsing and search.
 
+Successful indexing also publishes a separate metadata snapshot in the same
+database. It supports provider, exact project path, and date queries without
+reading previews. An interrupted or incomplete scan leaves the last completed
+snapshot intact. This is the foundation for reporting and database pagination;
+those user-facing features are not enabled yet. See
+`docs/adr/0010-queryable-session-metadata.md` for the storage and filter rules.
+
 The SQLite database lives in the platform cache directory:
 
 | Platform | Default path |

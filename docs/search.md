@@ -90,3 +90,16 @@ measured processes, checks session and preview byte totals, and reports replay
 time and Linux peak resident memory for each scenario. Set
 `AURYN_BENCH_SESSIONS` to change the history size. This isolates cache replay;
 it excludes UI state, prepared search fields, file discovery, and parsing.
+
+Run `cargo bench --bench metadata` to measure metadata indexing and queries over
+10,000, 50,000, and 100,000 sessions. It seeds preview payloads outside the
+measured processes, then measures initial and unchanged metadata refreshes,
+streaming, selective date counts, combined project/provider counts, unique
+project lookups, and first and deep pages. The corpus mixes shared projects
+with one distinct project per three sessions. Each scenario runs separately and
+reports Linux peak resident memory. `AURYN_BENCH_SESSIONS` overrides the dataset
+sizes. Metadata queries
+exclude preview payloads; refresh timing includes constructing synthetic
+sessions and staging their metadata, but excludes provider discovery, file
+parsing, and preview cache writes. SQL query-plan tests verify indexed searches;
+benchmark timings are informational rather than CI thresholds.
