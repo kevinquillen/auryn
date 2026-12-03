@@ -15,9 +15,11 @@ Each release publishes archives for:
 * Windows x86_64 (`x86_64-pc-windows-msvc`)
 
 The Linux targets use musl, so the binaries are statically linked and run on any
-distribution regardless of its glibc version. The aarch64 target is cross-linked
-with the Rust toolchain's bundled `rust-lld`, so no external cross toolchain is
-installed. Unix archives are `tar.gz`, Windows archives are `zip`. Each archive
+distribution regardless of its glibc version. Linux targets build on native
+x86_64 and ARM64 runners with `musl-tools`; `musl-gcc` compiles bundled SQLite
+and Rust's bundled `rust-lld` links Auryn with its self-contained musl runtime.
+macOS targets also use runners matching their architecture. Unix archives are
+`tar.gz`, Windows archives are `zip`. Each archive
 has a matching `.sha256` checksum file.
 
 ## Cutting a release
@@ -51,7 +53,11 @@ manual editing of the formula is required.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on pushes and pull requests: formatting check,
-clippy, and the test suite on Linux, macOS, and Windows.
+clippy, and the test suite on Linux, macOS, and Windows. It also builds all five
+release targets using `.github/actions/build-release`, the same composite action
+used by the release workflow. That action builds the optimized binary, runs the
+SQLite cache integration tests on the target, runs `--version`, and checks that
+Linux binaries have no dynamic interpreter or shared-library dependencies.
 
 ## Source of truth
 

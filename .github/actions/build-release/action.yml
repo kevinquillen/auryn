@@ -1,0 +1,68 @@
+name: Build and verify release target
+description: Build bundled SQLite and Auryn for a native release target and verify the result.
+inputs:
+  target:
+    description: Rust release target matching the runner architecture.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ inputs.target }}
+
+    - name: Configure native musl compiler
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        BUILD_TARGET: ${{ inputs.target }}
+      run: |
+        case "$BUILD_TARGET:$(uname -m)" in
+          x86_64-unknown-linux-musl:x86_64|aarch64-unknown-linux-musl:aarch64) ;;
+          *) echo "Unsupported musl target or runner architecture: $BUILD_TARGET" >&2; exit 1 ;;
+        esac
+        sudo apt-get update
+        sudo apt-get install --yes musl-tools
+        host_target=$(rustc -vV | sed -n 's/^host: //p')
+        linker="$(rustc --print sysroot)/lib/rustlib/$host_target/bin/rust-lld"
+        {
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc"
+          echo "CC_aarch64_unknown_linux_musl=musl-gcc"
+          echo "RUSTFLAGS=-C linker=$linker -C linker-flavor=ld.lld -C target-feature=+crt-static -C link-self-contained=yes"
+        } >> "$GITHUB_ENV"
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: release-${{ inputs.target }}
+
+    - name: Build release binary
+      shell: bash
+      env:
+        BUILD_TARGET: ${{ inputs.target }}
+      run: cargo build --locked --release --target "$BUILD_TARGET"
+
+    - name: Verify SQLite cache on the release target
+      shell: bash
+      env:
+        BUILD_TARGET: ${{ inputs.target }}
+      run: cargo test --locked --release --target "$BUILD_TARGET" --test session_cache
+
+    - name: Run release binary
+      shell: bash
+      env:
+        BUILD_TARGET: ${{ inputs.target }}
+      run: cargo run --locked --release --target "$BUILD_TARGET" -- --version
+
+    - name: Verify static Linux binary
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        BUILD_TARGET: ${{ inputs.target }}
+      run: |
+        binary="target/$BUILD_TARGET/release/auryn"
+        program_headers=$(readelf -l "$binary")
+        dynamic_section=$(readelf -d "$binary")
+        if [[ "$program_headers" == *INTERP* || "$dynamic_section" == *NEEDED* ]]; then
+          echo "Release binary must not require a dynamic loader or shared libraries" >&2
+          exit 1
+        fi
